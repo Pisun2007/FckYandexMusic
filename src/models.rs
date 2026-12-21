@@ -142,10 +142,193 @@ pub struct LyricsPayload {
     pub plain_lines: Vec<String>,
 }
 
-pub const MAX_WAVE_DURATION_SECS: i32 = 240;
+pub const MAX_WAVE_DURATION_SECS: i32 = 360;
 
 pub fn is_valid_wave_duration(duration_secs: i32) -> bool {
     duration_secs >= 60 && duration_secs <= MAX_WAVE_DURATION_SECS
+}
+
+pub fn is_phonk_track(t: &Track) -> bool {
+    let g = t.genre.to_lowercase();
+    if g.contains("phonk") || g.contains("фонк") {
+        return true;
+    }
+    let hay = format!("{} {} {}", t.title, t.artist, t.album).to_lowercase();
+    [
+        "phonk",
+        "фонк",
+        "phonkgenre",
+        "drift phonk",
+        "brazilian phonk",
+        "memphis phonk",
+        "cowbell",
+    ]
+    .iter()
+    .any(|kw| hay.contains(kw))
+}
+
+pub fn is_blocked_wave_theme(t: &Track) -> bool {
+    let g = t.genre.to_lowercase();
+    for kw in [
+        "religious",
+        "religion",
+        "spiritual",
+        "sacred",
+        "christian",
+        "gospel",
+        "orthodox",
+        "choral",
+        "liturgy",
+        "church",
+        "audiobook",
+        "podcast",
+        "fairy",
+        "lullaby",
+        "meditation",
+        "asmr",
+        "white noise",
+        "spoken",
+        "религи",
+        "православ",
+        "молитв",
+        "духовн",
+        "церков",
+        "частушк",
+        "аудиокниг",
+        "подкаст",
+        "сказк",
+        "детск",
+        "колыбельн",
+        "медитац",
+        "асмр",
+        "караоке",
+    ] {
+        if g.contains(kw) {
+            return true;
+        }
+    }
+    let hay = format!("{} {} {}", t.title, t.artist, t.album).to_lowercase();
+    for kw in [
+        "тропар",
+        "акафист",
+        "литург",
+        "псалм",
+        "молитв",
+        "молитвослов",
+        "православ",
+        "пасх",
+        "христос",
+        "воскресе!",
+        "воистину воскресе",
+        "воскресенский скит",
+        "монастыр",
+        "церков",
+        "богослуж",
+        "богородиц",
+        "благовест",
+        "праздничный звон",
+        "колокольный звон",
+        "певчие голоса",
+        "духовная музыка",
+        "свято-елисавет",
+        "любовь святая",
+        "праздничный хор",
+        "праздничный мужской хор",
+        "мужской камерный хор",
+        "частушк",
+        "слушать утром",
+        "аудиокниг",
+        "сказка",
+        "сказки",
+        "подкаст",
+        "белый шум",
+        "звуки природы",
+        "звуки дождя",
+        "для сна",
+        "медитац",
+        "асмр",
+        "asmr",
+        "колыбельн",
+        "детские песни",
+        "поздравление с",
+        "минусовка",
+        "karaoke",
+        "караоке",
+        "white noise",
+        "rain sounds",
+        "sleep sounds",
+        "audiobook",
+        "podcast",
+        "troparion",
+        "liturgy",
+        "psalm",
+        "orthodox",
+        "gregorian",
+        "religious",
+        "sacred choir",
+        "church choir",
+        "gospel choir",
+        "lullaby",
+    ] {
+        if hay.contains(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_wave_track_allowed(t: &Track, category_id: &str) -> bool {
+    if !is_valid_wave_duration(t.duration_secs) {
+        return false;
+    }
+    if is_blocked_wave_theme(t) {
+        return false;
+    }
+    if category_id != "gaming" && is_phonk_track(t) {
+        return false;
+    }
+    true
+}
+
+pub fn artist_names_norm(artist: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, _, _) in split_artist_chips(artist, "") {
+        let mut head = name;
+        for sep in [" feat. ", " ft. ", " feat ", " ft ", " x "] {
+            if let Some(pos) = head.to_lowercase().find(sep) {
+                let left = normalize_text(&head[..pos]);
+                if !left.is_empty() && !out.contains(&left) {
+                    out.push(left);
+                }
+                head = head[pos + sep.len()..].to_string();
+            }
+        }
+        let norm = normalize_text(&head);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    if out.is_empty() {
+        let norm = normalize_text(artist);
+        if !norm.is_empty() {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+pub fn chunk_saved_tracks<T: Clone>(items: Vec<T>, per_col: usize) -> Vec<(Vec<T>, Vec<T>)> {
+    if per_col == 0 || items.is_empty() {
+        return Vec::new();
+    }
+    let chunk_size = per_col * 2;
+    items
+        .chunks(chunk_size)
+        .map(|chunk| {
+            let split = chunk.len().min(per_col);
+            (chunk[..split].to_vec(), chunk[split..].to_vec())
+        })
+        .collect()
 }
 
 pub fn normalize_text(s: &str) -> String {
@@ -507,7 +690,8 @@ mod tests {
         assert_eq!(resample_waveform(&[], 48).len(), 48);
         assert!(is_valid_wave_duration(180));
         assert!(is_valid_wave_duration(240));
-        assert!(!is_valid_wave_duration(241));
+        assert!(is_valid_wave_duration(360));
+        assert!(!is_valid_wave_duration(361));
         assert!(!is_valid_wave_duration(45));
         assert_eq!(
             clean_display_title("eilirjmebw4nqcd-MORGENSHTERN%2C%20AK47%20x%20J.D.mp3"),
@@ -574,5 +758,43 @@ mod tests {
         let loaded_bare = parse_playlist_json(&bare).expect("bare parse");
         assert_eq!(loaded_bare.len(), 1);
         assert_eq!(loaded_bare[0].title, "Bare");
+    }
+
+    #[test]
+    fn filters_religious_spam_and_limits_phonk_to_gaming() {
+        let mut easter = mk("yandex", "Тропарь Пасхи (Христос Воскресе): Слушать утром", 320, false);
+        easter.artist = "Певчие Голоса, Праздничный хор Свято-Елисаветинского монастыря".into();
+        assert!(is_blocked_wave_theme(&easter));
+        assert!(!is_wave_track_allowed(&easter, "ru-top"));
+        assert!(!is_wave_track_allowed(&easter, "gaming"));
+
+        let mut bell = mk("yandex", "Воскресенский скит. Праздничный звон", 320, false);
+        bell.artist = "Завьялов Николай Иванович".into();
+        assert!(is_blocked_wave_theme(&bell));
+
+        let mut phonk = mk("yandex", "DRIFT NIGHT", 320, false);
+        phonk.genre = "Фонк".into();
+        assert!(is_phonk_track(&phonk));
+        assert!(!is_wave_track_allowed(&phonk, "ru-top"));
+        assert!(!is_wave_track_allowed(&phonk, "for-me"));
+        assert!(is_wave_track_allowed(&phonk, "gaming"));
+
+        let mut explicit_rap = mk("yandex", "8 миля", 320, false);
+        explicit_rap.artist = "madk1d, VILLIAN".into();
+        explicit_rap.genre = "Рэп".into();
+        explicit_rap.explicit = true;
+        assert!(is_wave_track_allowed(&explicit_rap, "ru-top"));
+        assert!(is_wave_track_allowed(&explicit_rap, "for-me"));
+    }
+
+    #[test]
+    fn chunk_saved_tracks_splits_eight_left_eight_right() {
+        let items: Vec<i32> = (1..=20).collect();
+        let chunks = chunk_saved_tracks(items, 8);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0, (1..=8).collect::<Vec<_>>());
+        assert_eq!(chunks[0].1, (9..=16).collect::<Vec<_>>());
+        assert_eq!(chunks[1].0, (17..=20).collect::<Vec<_>>());
+        assert!(chunks[1].1.is_empty());
     }
 }

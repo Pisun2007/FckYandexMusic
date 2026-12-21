@@ -1222,7 +1222,7 @@ component ContextMenuRow inherits Rectangle {
     in property <color> hover-bg: Theme.surface-control-hover;
     callback clicked();
 
-    height: 34px;
+    min-height: 34px;
     border-radius: 9px;
     background: r-ta.pressed ? Theme.surface-control-press : (r-ta.has-hover ? root.hover-bg : transparent);
     border-width: 1px;
@@ -1246,6 +1246,8 @@ component ContextMenuRow inherits Rectangle {
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 12px;
+        padding-top: 7px;
+        padding-bottom: 7px;
         spacing: 10px;
         alignment: start;
 
@@ -1263,13 +1265,14 @@ component ContextMenuRow inherits Rectangle {
         }
 
         Text {
+            horizontal-stretch: 1;
             text: root.label;
             color: r-ta.has-hover ? #ffffff : root.accent-color;
             font-family: Theme.font-sans;
             font-size: Theme.text-card;
             font-weight: 500;
             vertical-alignment: center;
-            overflow: elide;
+            wrap: word-wrap;
         }
     }
 
@@ -1295,6 +1298,7 @@ export component TrackContextMenu inherits Rectangle {
     callback open-album();
     callback copy-title();
     callback restore-disliked();
+    callback block-artist();
 
     opacity: root.shown ? 1.0 : 0.0;
     visible: self.opacity > 0.01;
@@ -1307,7 +1311,7 @@ export component TrackContextMenu inherits Rectangle {
     }
 
     menu := Rectangle {
-        property <length> menu-w: 248px;
+        property <length> menu-w: 286px;
         property <length> menu-h: menu-layout.preferred-height;
         property <length> raw-x: root.anchor-x - menu-w + 28px;
         property <length> raw-y: root.anchor-y + 34px;
@@ -1450,6 +1454,18 @@ export component TrackContextMenu inherits Rectangle {
                 accent-color: Theme.success;
                 label: "Вернуть в волну";
                 clicked => { root.restore-disliked(); }
+            }
+
+            Rectangle { height: 2px; background: transparent; }
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+            Rectangle { height: 2px; background: transparent; }
+
+            ContextMenuRow {
+                icon: Icons.ban;
+                icon-color: Theme.dislike;
+                accent-color: Theme.dislike;
+                label: "Больше не рекомендовать от этого исполнителя";
+                clicked => { root.block-artist(); }
             }
         }
     }
@@ -1811,7 +1827,7 @@ export component AuthGate inherits Rectangle {
     in property <bool> checking: false;
     in property <string> error-text: "";
     in property <bool> allow-offline: false;
-    in property <string> version-label: "v2.3.1";
+    in property <string> version-label: "v2.3.5";
 
     callback submit(string);
     callback retry();

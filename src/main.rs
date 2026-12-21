@@ -40,9 +40,10 @@ use local::{default_music_folder, ensure_default_music_folder, read_local_lyrics
 use lyrics::fetch_lyrics;
 use media::{MediaSession, OsMediaAction};
 use models::{
-    canonical_pair_key, contains_cyrillic, dedup_rank, format_gb, format_time,
-    is_valid_wave_duration, normalize_text, parse_playlist_json, preview_waveform,
-    resample_waveform, split_artist_chips, LyricsPayload, Track,
+    artist_names_norm, canonical_pair_key, chunk_saved_tracks, contains_cyrillic, dedup_rank,
+    format_gb, format_time, is_valid_wave_duration, is_wave_track_allowed, normalize_text,
+    parse_playlist_json, preview_waveform, resample_waveform, split_artist_chips, LyricsPayload,
+    Track,
 };
 use sources::SourceClient;
 use yandex::{ResolvedStream, TokenCheckError};
@@ -1051,7 +1052,9 @@ impl AppState {
 
     fn remove_from_wave(&mut self, key: &str, disliked_artist: Option<&str>) {
         let cur = self.current_key.clone();
-        let d_norm = disliked_artist.map(normalize_text).filter(|s| !s.is_empty());
+        let d_norms: HashSet<String> = disliked_artist
+            .map(|a| artist_names_norm(a).into_iter().collect())
+            .unwrap_or_default();
         self.wave_keys.retain(|k| {
             if k == key {
                 return false;
@@ -1059,9 +1062,15 @@ impl AppState {
             if cur.as_deref() == Some(k.as_str()) {
                 return true;
             }
-            if let (Some(dn), Some(t)) = (d_norm.as_deref(), self.tracks.get(k)) {
-                if !t.liked && normalize_text(&t.artist) == dn {
-                    return false;
+            if !d_norms.is_empty() {
+                if let Some(t) = self.tracks.get(k) {
+                    if !t.liked
+                        && artist_names_norm(&t.artist)
+                            .iter()
+                            .any(|n| d_norms.contains(n))
+                    {
+                        return false;
+                    }
                 }
             }
             true
@@ -1080,6 +1089,7 @@ impl AppState {
             .map(|t| canonical_pair_key(&t.title, &t.artist))
             .collect();
         let disliked_artists = self.db.disliked_artists();
+        let blocked_artists = self.db.blocked_artists();
         let mut fresh: Vec<String> = Vec::new();
         for k in keys {
             if existing_keys.contains(&k) || self.wave_played_keys.contains(&k) {
@@ -1088,10 +1098,14 @@ impl AppState {
             let Some(t) = self.tracks.get(&k) else {
                 continue;
             };
-            if t.disliked || !is_valid_wave_duration(t.duration_secs) {
+            if t.disliked || !is_wave_track_allowed(t, &self.active_wave_id) {
                 continue;
             }
-            if !t.liked && disliked_artists.contains(&normalize_text(&t.artist)) {
+            let art_norms = artist_names_norm(&t.artist);
+            if art_norms.iter().any(|a| blocked_artists.contains(a)) {
+                continue;
+            }
+            if !t.liked && art_norms.iter().any(|a| disliked_artists.contains(a)) {
                 continue;
             }
             if self.wave_hide_liked && t.liked && self.active_wave_id != "forgotten" {
@@ -1132,8 +1146,10 @@ impl AppState {
     fn rebuild_wave_ranking(&mut self) {
         let (artist_w, genre_w) = self.db.load_weights();
         let disliked_artists = self.db.disliked_artists();
+        let blocked_artists = self.db.blocked_artists();
         let genre_filter = GENRES[self.genre_idx];
         let region_filter = REGIONS[self.region_idx];
+        let only_fetched = self.active_wave_id != "forgotten" && !self.wave_fetched_keys.is_empty();
 
         let forgotten_order: HashMap<String, usize> = self
             .db
@@ -1149,13 +1165,20 @@ impl AppState {
             if t.source != "yandex" && t.source != "local" {
                 continue;
             }
+            if only_fetched && !self.wave_fetched_keys.contains(&t.key) {
+                continue;
+            }
             if t.disliked {
                 continue;
             }
-            if !t.liked && disliked_artists.contains(&normalize_text(&t.artist)) {
+            if !is_wave_track_allowed(t, &self.active_wave_id) {
                 continue;
             }
-            if !is_valid_wave_duration(t.duration_secs) {
+            let art_norms = artist_names_norm(&t.artist);
+            if art_norms.iter().any(|a| blocked_artists.contains(a)) {
+                continue;
+            }
+            if !t.liked && art_norms.iter().any(|a| disliked_artists.contains(a)) {
                 continue;
             }
             if self.wave_hide_liked && t.liked && self.active_wave_id != "forgotten" {
@@ -1201,17 +1224,11 @@ impl AppState {
 
         let seed = self.wave_session_seed;
         let is_ru_wave = self.active_wave_id == "ru-top";
+        let is_world_wave = self.active_wave_id == "world-top";
         let mut ranked: Vec<(f32, String)> = pool
             .into_values()
             .map(|t| {
                 let mut score = (dedup_rank(t) as f32) * 0.001;
-                if !self.wave_fetched_keys.is_empty() && self.active_wave_id != "forgotten" {
-                    if self.wave_fetched_keys.contains(&t.key) {
-                        score += 40.0;
-                    } else {
-                        score -= 10.0;
-                    }
-                }
                 if let Some(&aw) = artist_w.get(&normalize_text(&t.artist)) {
                     score += aw * 2.5;
                 }
@@ -1219,19 +1236,23 @@ impl AppState {
                     score += gw * 1.5;
                 }
                 if t.liked {
-                    score += 2.0;
+                    score += 3.0;
                 }
-                if t.release_year >= 2023 {
-                    score += 5.0;
-                } else if t.release_year >= 2020 {
-                    score += 3.5;
+                if t.release_year >= 2024 {
+                    score += 6.0;
+                } else if t.release_year >= 2021 {
+                    score += 4.0;
                 } else if t.release_year >= 2016 {
                     score += 1.5;
                 } else if t.release_year > 0 && t.release_year < 2012 {
                     score -= 4.5;
                 }
-                if is_ru_wave && (contains_cyrillic(&t.title) || contains_cyrillic(&t.artist)) {
-                    score += 2.5;
+                let has_cyr = contains_cyrillic(&t.title) || contains_cyrillic(&t.artist);
+                if is_ru_wave && has_cyr {
+                    score += 3.5;
+                }
+                if is_world_wave && !has_cyr {
+                    score += 5.0;
                 }
                 if self.wave_fresh && t.cached {
                     score += 0.25;
@@ -1246,7 +1267,7 @@ impl AppState {
                     h = h.wrapping_mul(6364136223846793005).wrapping_add(b as u64);
                 }
                 let jitter = ((h >> 40) as f32) / ((1u64 << 24) as f32);
-                score += jitter * 8.0;
+                score += jitter * 2.2;
                 (score, t.key.clone())
             })
             .collect();
@@ -1316,9 +1337,18 @@ impl AppState {
         liked.sort_by(|a, b| {
             let (ora, oa, ta) = self.like_order.get(&a.key).copied().unwrap_or((0, 0, 0));
             let (orb, ob, tb) = self.like_order.get(&b.key).copied().unwrap_or((0, 0, 0));
-            let ka = (ora, oa == 0, oa, ta);
-            let kb = (orb, ob == 0, ob, tb);
-            ka.cmp(&kb).then_with(|| a.title.cmp(&b.title))
+            match ora.cmp(&orb) {
+                std::cmp::Ordering::Equal => {
+                    if ora == 0 {
+                        (tb, ob).cmp(&(ta, oa)).then_with(|| a.title.cmp(&b.title))
+                    } else {
+                        (oa == 0, oa, ta)
+                            .cmp(&(ob == 0, ob, tb))
+                            .then_with(|| a.title.cmp(&b.title))
+                    }
+                }
+                ord => ord,
+            }
         });
         liked
     }
@@ -1559,9 +1589,14 @@ impl AppState {
             .take(self.saved_limit)
             .map(|t| self.to_item(t))
             .collect();
-        let mid = (shown_liked.len() + 1) / 2;
-        ui.set_liked_col1(ModelRc::new(VecModel::from(shown_liked[..mid].to_vec())));
-        ui.set_liked_col2(ModelRc::new(VecModel::from(shown_liked[mid..].to_vec())));
+        let chunks: Vec<SavedChunk> = chunk_saved_tracks(shown_liked, 8)
+            .into_iter()
+            .map(|(left, right)| SavedChunk {
+                left: ModelRc::new(VecModel::from(left)),
+                right: ModelRc::new(VecModel::from(right)),
+            })
+            .collect();
+        ui.set_saved_chunks(ModelRc::new(VecModel::from(chunks)));
         ui.set_liked_total_count(total_liked as i32);
         ui.set_saved_has_more(total_liked > self.saved_limit);
 
@@ -2264,7 +2299,6 @@ fn start_playing_track(
         let cached_p = s.cache.existing_audio(&s.db, &tr.key);
         (tr, prev_info, prev_elapsed, local_p, cached_p, play_gen)
     };
-    let _ = (prev_track_info, prev_elapsed);
 
     {
         let mut s = st.borrow_mut();
@@ -2291,6 +2325,43 @@ fn start_playing_track(
                 cover_url.as_deref(),
             );
             m.update_playback(true, 0);
+        }
+    }
+
+    let (prev_feedback, start_feedback) = {
+        let s = st.borrow();
+        let pf = if auto_skip_penalty && prev_elapsed > 1 && prev_elapsed < 30 {
+            prev_track_info.as_ref().and_then(|(pk, _, _, liked)| {
+                if pk != &track.key && !liked {
+                    s.tracks
+                        .get(pk)
+                        .filter(|pt| pt.source == "yandex" && !pt.source_id.is_empty())
+                        .map(|pt| (s.active_wave_id.clone(), pt.source_id.clone(), prev_elapsed as f32))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let sf = (track.source == "yandex" && !track.source_id.is_empty())
+            .then(|| (s.active_wave_id.clone(), track.source_id.clone()));
+        (pf, sf)
+    };
+    {
+        let s = st.borrow();
+        let src = s.sources.clone();
+        let rt = Arc::clone(&s.rt);
+        if let Some((cat, sid, secs)) = prev_feedback {
+            let src2 = src.clone();
+            rt.spawn(async move {
+                src2.send_rotor_feedback(&cat, "skip", Some(&sid), Some(secs)).await;
+            });
+        }
+        if let Some((cat, sid)) = start_feedback {
+            rt.spawn(async move {
+                src.send_rotor_feedback(&cat, "trackStarted", Some(&sid), None).await;
+            });
         }
     }
 
@@ -2575,15 +2646,16 @@ fn trigger_lyrics_fetch(st: &Rc<RefCell<AppState>>, _ui: &MainWindow, track: &Tr
 }
 
 fn trigger_wave_fetch(st: &Rc<RefCell<AppState>>, ui: &MainWindow, play_on_ready: bool, is_refill: bool) {
-    let (req_gen, cat_id, genre, page, seed, liked_artists, liked_genres, exclude_keys, client, rt) = {
+    let (req_gen, cat_id, genre, page, seed, liked_artist_ids, liked_genres, blocked_artists, exclude_keys, client, rt) = {
         let mut s = st.borrow_mut();
         let req_gen = s.wave_gen.fetch_add(1, Ordering::SeqCst) + 1;
         s.wave_loading = true;
         s.wave_error.clear();
         s.wave_play_on_ready = play_on_ready;
         s.wave_refill_mode = is_refill;
-        let la = s.db.top_liked_artists(6);
+        let la_ids = s.db.top_liked_artist_ids(8);
         let lg = s.db.top_liked_genres(4);
+        let blocked = s.db.blocked_artists();
         let mut exclude_keys = s.wave_played_keys.clone();
         exclude_keys.extend(s.wave_seen_prev.iter().cloned());
         exclude_keys.extend(s.wave_keys.iter().cloned());
@@ -2593,8 +2665,9 @@ fn trigger_wave_fetch(st: &Rc<RefCell<AppState>>, ui: &MainWindow, play_on_ready
             GENRES[s.genre_idx].to_string(),
             s.wave_page,
             s.wave_session_seed,
-            la,
+            la_ids,
             lg,
+            blocked,
             exclude_keys,
             s.sources.clone(),
             Arc::clone(&s.rt),
@@ -2604,7 +2677,16 @@ fn trigger_wave_fetch(st: &Rc<RefCell<AppState>>, ui: &MainWindow, play_on_ready
 
     rt.spawn(async move {
         let res = client
-            .fetch_wave_category(&cat_id, &genre, page, seed, &liked_artists, &liked_genres, &exclude_keys)
+            .fetch_wave_category(
+                &cat_id,
+                &genre,
+                page,
+                seed,
+                &liked_artist_ids,
+                &liked_genres,
+                &blocked_artists,
+                &exclude_keys,
+            )
             .await;
         let _ = slint::invoke_from_event_loop(move || {
             WAVE_RESULTS.with(|wr| {
@@ -2901,7 +2983,7 @@ fn main() -> Result<(), slint::PlatformError> {
         album_error: String::new(),
         artist_gen: Arc::new(AtomicU64::new(0)),
         album_gen: Arc::new(AtomicU64::new(0)),
-        saved_limit: 500,
+        saved_limit: 16,
         history_limit: 80,
         search_limit: 80,
         local_limit: 80,
@@ -2910,9 +2992,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let wave_row1 = vec![
         WaveCategory { id: "ru-top".into(), title: "Популярное в России".into(), subtitle: "Чарт России и ваша волна".into(), proposed: false, accent: Color::from_rgb_u8(244, 63, 94) },
         WaveCategory { id: "world-top".into(), title: "Слушают на западе".into(), subtitle: "Чарт США и западный поп".into(), proposed: false, accent: Color::from_rgb_u8(56, 189, 248) },
-        WaveCategory { id: "for-me".into(), title: "Под меня".into(), subtitle: "Похожие на сохранённые без 💔".into(), proposed: false, accent: Color::from_rgb_u8(192, 132, 252) },
+        WaveCategory { id: "for-me".into(), title: "Под меня".into(), subtitle: "На основе ваших лайков и вкуса".into(), proposed: false, accent: Color::from_rgb_u8(192, 132, 252) },
         WaveCategory { id: "happy".into(), title: "Весёлое".into(), subtitle: "Светлые подборки по настроению".into(), proposed: false, accent: Color::from_rgb_u8(245, 158, 11) },
-        WaveCategory { id: "calm".into(), title: "Спокойное".into(), subtitle: "Мягкий фонк, эмбиент и ночь".into(), proposed: false, accent: Color::from_rgb_u8(52, 211, 153) },
+        WaveCategory { id: "calm".into(), title: "Спокойное".into(), subtitle: "Эмбиент, инди и ночной чилл".into(), proposed: false, accent: Color::from_rgb_u8(52, 211, 153) },
     ];
     let wave_row2 = vec![
         WaveCategory { id: "gaming".into(), title: "Для игр".into(), subtitle: "Фонк, драйв и высокий темп".into(), proposed: false, accent: Color::from_rgb_u8(244, 63, 94) },
@@ -3279,10 +3361,23 @@ fn main() -> Result<(), slint::PlatformError> {
             }
 
             if ended_auto {
-                let (repeat, cur_k, next_k) = {
+                let (repeat, cur_k, next_k, finished_fb) = {
                     let s = st.borrow();
-                    (s.is_repeat, s.current_key.clone(), s.next_track_key())
+                    let fb = s.current_track().and_then(|t| {
+                        (t.source == "yandex" && !t.source_id.is_empty()).then(|| {
+                            (s.active_wave_id.clone(), t.source_id.clone(), t.duration_secs.max(0) as f32)
+                        })
+                    });
+                    (s.is_repeat, s.current_key.clone(), s.next_track_key(), fb)
                 };
+                if let Some((cat, sid, secs)) = finished_fb {
+                    let s = st.borrow();
+                    let src = s.sources.clone();
+                    let rt = Arc::clone(&s.rt);
+                    rt.spawn(async move {
+                        src.send_rotor_feedback(&cat, "trackFinished", Some(&sid), Some(secs)).await;
+                    });
+                }
                 if repeat {
                     if let Some(k) = cur_k {
                         start_playing_track(&st, &w, &tt, k, false, false);
@@ -4154,6 +4249,17 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = s.db.set_like(&k, &artist, &genre, now_liked);
             if now_liked {
                 s.like_order = s.db.load_like_order();
+                if let Some(t) = s.tracks.get(&k) {
+                    if t.source == "yandex" && !t.source_id.is_empty() {
+                        let cat = s.active_wave_id.clone();
+                        let sid = t.source_id.clone();
+                        let src = s.sources.clone();
+                        let rt = Arc::clone(&s.rt);
+                        rt.spawn(async move {
+                            src.send_rotor_feedback(&cat, "like", Some(&sid), None).await;
+                        });
+                    }
+                }
             } else {
                 s.like_order.remove(&k);
             }
@@ -4222,6 +4328,17 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     s.like_order.remove(&k);
                     let _ = s.db.set_dislike(&k, &artist, &genre, true);
+                    if let Some(t) = s.tracks.get(&k) {
+                        if t.source == "yandex" && !t.source_id.is_empty() {
+                            let cat = s.active_wave_id.clone();
+                            let sid = t.source_id.clone();
+                            let src = s.sources.clone();
+                            let rt = Arc::clone(&s.rt);
+                            rt.spawn(async move {
+                                src.send_rotor_feedback(&cat, "dislike", Some(&sid), None).await;
+                            });
+                        }
+                    }
                     s.last_disliked = Some((k.clone(), Some(k.clone())));
                     let nk = s.next_track_key();
                     s.remove_from_wave(&k, Some(&artist));
@@ -4307,6 +4424,17 @@ fn main() -> Result<(), slint::PlatformError> {
                     if now_liked {
                         let _ = s.db.set_dislike(&k, &artist, &genre, false);
                         s.like_order = s.db.load_like_order();
+                        if let Some(t) = s.tracks.get(&k) {
+                            if t.source == "yandex" && !t.source_id.is_empty() {
+                                let cat = s.active_wave_id.clone();
+                                let sid = t.source_id.clone();
+                                let src = s.sources.clone();
+                                let rt = Arc::clone(&s.rt);
+                                rt.spawn(async move {
+                                    src.send_rotor_feedback(&cat, "like", Some(&sid), None).await;
+                                });
+                            }
+                        }
                     } else {
                         s.like_order.remove(&k);
                     }
@@ -4409,6 +4537,17 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     s.like_order.remove(&k);
                     let _ = s.db.set_dislike(&k, &artist, &genre, true);
+                    if let Some(t) = s.tracks.get(&k) {
+                        if t.source == "yandex" && !t.source_id.is_empty() {
+                            let cat = s.active_wave_id.clone();
+                            let sid = t.source_id.clone();
+                            let src = s.sources.clone();
+                            let rt = Arc::clone(&s.rt);
+                            rt.spawn(async move {
+                                src.send_rotor_feedback(&cat, "dislike", Some(&sid), None).await;
+                            });
+                        }
+                    }
                     s.last_disliked = Some((k.clone(), if is_cur { Some(k.clone()) } else { None }));
                     let nk = if is_cur { s.next_track_key() } else { None };
                     s.remove_from_wave(&k, Some(&artist));
@@ -4505,6 +4644,71 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.borrow().refresh_ui(&w);
                 show_toast(&w, &tt, &format!("«{}» возвращён в волну", title), false);
             }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let ui_w = ui.as_weak();
+        let tt = Rc::clone(&toast_timer);
+        ui.on_block_track_artist(move |key| {
+            let Some(w) = ui_w.upgrade() else { return };
+            let k = key.to_string();
+            let (artist_label, is_current, next_k) = {
+                let mut s = st.borrow_mut();
+                if !s.tracks.contains_key(&k) {
+                    let cat = s
+                        .artist_page
+                        .top_tracks
+                        .iter()
+                        .chain(s.album_page.tracks.iter())
+                        .find(|t| t.key == k)
+                        .cloned();
+                    if let Some(c) = cat {
+                        let _ = s.db.upsert_track(&c);
+                        s.tracks.insert(k.clone(), c);
+                    }
+                }
+                let Some(tr) = s.tracks.get(&k).cloned() else {
+                    return;
+                };
+                let primary_name = split_artist_chips(&tr.artist, &tr.artist_id)
+                    .into_iter()
+                    .next()
+                    .map(|(n, _, _)| n)
+                    .unwrap_or_else(|| tr.artist.clone());
+                let _ = s.db.block_artist(&primary_name);
+                if tr.source == "yandex" && !tr.source_id.is_empty() {
+                    let cat = s.active_wave_id.clone();
+                    let sid = tr.source_id.clone();
+                    let src = s.sources.clone();
+                    let rt = Arc::clone(&s.rt);
+                    rt.spawn(async move {
+                        src.send_rotor_feedback(&cat, "dislike", Some(&sid), None).await;
+                    });
+                }
+                let is_cur = s.current_key.as_deref() == Some(k.as_str());
+                s.remove_from_wave(&k, Some(&primary_name));
+                let nk = if is_cur { s.next_track_key() } else { None };
+                (primary_name, is_cur, nk)
+            };
+            if is_current {
+                if let Some(nk) = next_k {
+                    start_playing_track(&st, &w, &tt, nk, false, false);
+                } else {
+                    st.borrow().audio.send(AudioCmd::Stop);
+                    st.borrow_mut().current_key = None;
+                    st.borrow_mut().is_playing = false;
+                    st.borrow().refresh_ui(&w);
+                }
+            } else {
+                st.borrow().refresh_ui(&w);
+            }
+            show_toast(
+                &w,
+                &tt,
+                &format!("Больше не рекомендуем: «{}»", artist_label),
+                false,
+            );
         });
     }
     {
@@ -5102,7 +5306,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             let payload = serde_json::json!({
                 "app": "FckYandex",
-                "version": "2.3.1",
+                "version": "2.3.5",
                 "count": snapshot.len(),
                 "tracks": snapshot,
             });
@@ -5482,7 +5686,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let st = Rc::clone(&state);
         let ui_w = ui.as_weak();
         ui.on_load_more_saved(move || {
-            st.borrow_mut().saved_limit += 80;
+            st.borrow_mut().saved_limit += 16;
             if let Some(w) = ui_w.upgrade() {
                 let mut s = st.borrow_mut();
                 s.ensure_covers_loaded(w.as_weak(), &st);

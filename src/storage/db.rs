@@ -5,7 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::models::{is_paywall_lyrics, normalize_text, strip_ru_translation, LyricsPayload, Track};
+use crate::models::{
+    artist_names_norm, is_paywall_lyrics, normalize_text, strip_ru_translation, LyricsPayload,
+    Track,
+};
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -141,6 +144,12 @@ impl Database {
                 PRIMARY KEY (track_key, session_id)
             );
             CREATE INDEX IF NOT EXISTS idx_wave_history_session ON wave_history(session_id);
+
+            CREATE TABLE IF NOT EXISTS blocked_artists (
+                artist_norm TEXT PRIMARY KEY,
+                artist_name TEXT NOT NULL,
+                blocked_at INTEGER NOT NULL
+            );
             ",
         )?;
         for sql in [
@@ -777,6 +786,56 @@ impl Database {
         out
     }
 
+    pub fn top_liked_artist_ids(&self, limit: usize) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT t.artist_id, t.artist, COUNT(*) AS cnt
+             FROM likes l
+             JOIN tracks t ON t.key = l.track_key
+             WHERE t.artist_id != '' AND t.artist != '' AND t.artist != 'Локальный файл' AND t.artist != 'Unknown'
+             GROUP BY t.artist_id
+             ORDER BY cnt DESC, MAX(l.liked_at) DESC
+             LIMIT ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![limit as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for r in rows.flatten() {
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn block_artist(&self, artist_name: &str) -> rusqlite::Result<()> {
+        let norm = normalize_text(artist_name);
+        if norm.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO blocked_artists (artist_norm, artist_name, blocked_at)
+             VALUES (?1, ?2, ?3)",
+            params![norm, artist_name.trim(), now_unix()],
+        )?;
+        self.bump_artist_weight(artist_name, -50.0)?;
+        Ok(())
+    }
+
+    pub fn blocked_artists(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        if let Ok(mut stmt) = self.conn.prepare("SELECT artist_norm FROM blocked_artists") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for r in rows.flatten() {
+                    if !r.is_empty() {
+                        out.insert(r);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn disliked_artists(&self) -> HashSet<String> {
         let mut out = HashSet::new();
         if let Ok(mut stmt) = self.conn.prepare(
@@ -784,9 +843,8 @@ impl Database {
         ) {
             if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
                 for r in rows.flatten() {
-                    let norm = normalize_text(&r);
-                    if !norm.is_empty() {
-                        out.insert(norm);
+                    for part in artist_names_norm(&r) {
+                        out.insert(part);
                     }
                 }
             }
@@ -857,6 +915,9 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert!(loaded.iter().find(|t| t.key == "k1").unwrap().liked);
         assert!(loaded.iter().find(|t| t.key == "k2").unwrap().disliked);
+
+        db.block_artist("Choir Group").unwrap();
+        assert!(db.blocked_artists().contains("choir group"));
 
         db.record_play("k1", 100, false, true);
         db.record_search_query("Alpha");

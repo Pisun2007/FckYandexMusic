@@ -3,6 +3,7 @@ import { Theme } from "tokens.slint";
 import { Icons } from "icons.slint";
 import {
     TrackItem,
+    SavedChunk,
     ArtistChip,
     ReleaseItem,
     WaveCategory,
@@ -516,8 +517,7 @@ component SavedCompactRow inherits Rectangle {
 }
 
 export component SavedView inherits Rectangle {
-    in property <[TrackItem]> liked-col1;
-    in property <[TrackItem]> liked-col2;
+    in property <[SavedChunk]> saved-chunks;
     in property <int> total-count;
     in property <bool> has-more: false;
     in property <string> current-track-key;
@@ -614,40 +614,44 @@ export component SavedView inherits Rectangle {
                 }
             }
 
-            if root.total-count > 0 : HorizontalLayout {
-                spacing: 32px;
+            if root.total-count > 0 : VerticalLayout {
+                spacing: 22px;
 
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 6px;
-                    alignment: start;
-                    for tr in root.liked-col1 : SavedCompactRow {
-                        track: tr;
-                        is-current: tr.key == root.current-track-key;
-                        play-clicked => { root.play-track(tr.key); }
-                        toggle-like => { root.toggle-like(tr.key); }
-                        dislike-clicked => { root.dislike-track(tr.key); }
-                        open-album => { root.open-album(tr.album-id, tr.album != "" ? tr.album : tr.title, tr.artist); }
-                        open-artist => { root.open-artist(tr.artist, tr.artist-id); }
-                        open-artist-chip(name, id) => { root.open-artist(name, id); }
-                        more-clicked(t, px, py) => { root.more-track(t, px, py); }
+                for chunk in root.saved-chunks : HorizontalLayout {
+                    spacing: 32px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        alignment: start;
+                        for tr in chunk.left : SavedCompactRow {
+                            track: tr;
+                            is-current: tr.key == root.current-track-key;
+                            play-clicked => { root.play-track(tr.key); }
+                            toggle-like => { root.toggle-like(tr.key); }
+                            dislike-clicked => { root.dislike-track(tr.key); }
+                            open-album => { root.open-album(tr.album-id, tr.album != "" ? tr.album : tr.title, tr.artist); }
+                            open-artist => { root.open-artist(tr.artist, tr.artist-id); }
+                            open-artist-chip(name, id) => { root.open-artist(name, id); }
+                            more-clicked(t, px, py) => { root.more-track(t, px, py); }
+                        }
                     }
-                }
 
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 6px;
-                    alignment: start;
-                    for tr in root.liked-col2 : SavedCompactRow {
-                        track: tr;
-                        is-current: tr.key == root.current-track-key;
-                        play-clicked => { root.play-track(tr.key); }
-                        toggle-like => { root.toggle-like(tr.key); }
-                        dislike-clicked => { root.dislike-track(tr.key); }
-                        open-album => { root.open-album(tr.album-id, tr.album != "" ? tr.album : tr.title, tr.artist); }
-                        open-artist => { root.open-artist(tr.artist, tr.artist-id); }
-                        open-artist-chip(name, id) => { root.open-artist(name, id); }
-                        more-clicked(t, px, py) => { root.more-track(t, px, py); }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        alignment: start;
+                        for tr in chunk.right : SavedCompactRow {
+                            track: tr;
+                            is-current: tr.key == root.current-track-key;
+                            play-clicked => { root.play-track(tr.key); }
+                            toggle-like => { root.toggle-like(tr.key); }
+                            dislike-clicked => { root.dislike-track(tr.key); }
+                            open-album => { root.open-album(tr.album-id, tr.album != "" ? tr.album : tr.title, tr.artist); }
+                            open-artist => { root.open-artist(tr.artist, tr.artist-id); }
+                            open-artist-chip(name, id) => { root.open-artist(name, id); }
+                            more-clicked(t, px, py) => { root.more-track(t, px, py); }
+                        }
                     }
                 }
             }

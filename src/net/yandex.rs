@@ -258,6 +258,85 @@ impl YandexClient {
         Ok(unwrap_result(val))
     }
 
+    pub async fn post_json(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        body: &Value,
+    ) -> Result<Value, String> {
+        let token = self.token_value()?;
+        let url = format!("{}{}", BASE_URL, path);
+        let mut req = self
+            .http
+            .post(&url)
+            .header("Authorization", format!("OAuth {}", token))
+            .header("X-Yandex-Music-Client", CLIENT_HEADER)
+            .header("X-Yandex-Music-Frontend", "new")
+            .header("X-Yandex-Music-Without-Invocation-Info", "1")
+            .json(body);
+        if !query.is_empty() {
+            req = req.query(query);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Яндекс Музыка: сеть недоступна ({})", e))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("Яндекс Музыка: HTTP {}", status.as_u16()));
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Ok(unwrap_result(val))
+    }
+
+    pub async fn rotor_feedback(
+        &self,
+        station: &str,
+        batch_id: Option<&str>,
+        event_type: &str,
+        track_id: Option<&str>,
+        total_played_secs: Option<f32>,
+    ) -> Result<(), String> {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let ts = unix_to_iso8601(now_secs);
+        let mut payload = serde_json::json!({
+            "type": event_type,
+            "timestamp": ts,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(tid) = track_id {
+                if !tid.is_empty() {
+                    obj.insert("trackId".to_string(), Value::String(tid.to_string()));
+                }
+            }
+            if let Some(secs) = total_played_secs {
+                obj.insert(
+                    "totalPlayedSeconds".to_string(),
+                    serde_json::json!(secs.max(0.0)),
+                );
+            }
+            if event_type == "radioStarted" {
+                obj.insert("from".to_string(), Value::String("FckYandex".to_string()));
+            }
+        }
+        let mut query = Vec::new();
+        if let Some(bid) = batch_id {
+            if !bid.is_empty() {
+                query.push(("batch-id", bid.to_string()));
+            }
+        }
+        let path = format!("/rotor/station/{}/feedback", station);
+        let _ = self.post_json(&path, &query, &payload).await?;
+        Ok(())
+    }
+
     pub async fn search_tracks(&self, text: &str) -> Result<Vec<Track>, String> {
         let val = self
             .get_json(
@@ -406,6 +485,11 @@ impl YandexClient {
             ],
         )
         .await
+    }
+
+    pub async fn artist_similar_raw(&self, artist_id: &str) -> Result<Value, String> {
+        self.get_json(&format!("/artists/{}/similar", artist_id), &[])
+            .await
     }
 
     pub async fn artist_direct_albums_raw(
@@ -696,9 +780,34 @@ pub fn map_codec_ext(codec: &str) -> &'static str {
     }
 }
 
+fn unix_to_iso8601(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if mo <= 2 { 1 } else { 0 };
+    format!("{year:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
 pub fn parse_track(v: &Value) -> Option<Track> {
     if v.get("available").and_then(|b| b.as_bool()) == Some(false) {
         return None;
+    }
+    if let Some(kind) = v.get("type").and_then(|t| t.as_str()) {
+        let kl = kind.trim().to_ascii_lowercase();
+        if !kl.is_empty() && kl != "music" {
+            return None;
+        }
     }
     let id = val_to_string(v.get("id")?)?;
     if id.is_empty() {

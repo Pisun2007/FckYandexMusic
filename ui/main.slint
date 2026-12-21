@@ -3,6 +3,7 @@ import { Theme } from "tokens.slint";
 import { Icons } from "icons.slint";
 import {
     TrackItem,
+    SavedChunk,
     ArtistChip,
     ReleaseItem,
     WaveCategory,
@@ -126,8 +127,7 @@ export component MainWindow inherits Window {
 
     in property <[TrackItem]> wave-tracks;
     in property <[TrackItem]> upcoming-tracks;
-    in property <[TrackItem]> liked-col1;
-    in property <[TrackItem]> liked-col2;
+    in property <[SavedChunk]> saved-chunks;
     in property <int> liked-total-count;
     in property <bool> saved-has-more: false;
     in property <[TrackItem]> disliked-tracks;
@@ -193,6 +193,7 @@ export component MainWindow inherits Window {
     callback toggle-like-track(string);
     callback dislike-track(string);
     callback restore-disliked(string);
+    callback block-track-artist(string);
     callback open-track-lyrics(string, int);
     callback copy-track-text(string);
     callback play-track(string);
@@ -1686,8 +1687,7 @@ export component MainWindow inherits Window {
 
                         if root.active-page == 3 : SavedView {
                             width: 100%; height: 100%;
-                            liked-col1: root.liked-col1;
-                            liked-col2: root.liked-col2;
+                            saved-chunks: root.saved-chunks;
                             total-count: root.liked-total-count;
                             has-more: root.saved-has-more;
                             current-track-key: root.current-track.key;
@@ -2024,6 +2024,10 @@ export component MainWindow inherits Window {
                 restore-disliked => {
                     root.track-menu-open = false;
                     root.restore-disliked(root.track-menu-item.key);
+                }
+                block-artist => {
+                    root.track-menu-open = false;
+                    root.block-track-artist(root.track-menu-item.key);
                 }
             }
 
