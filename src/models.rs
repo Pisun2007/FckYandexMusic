@@ -293,17 +293,17 @@ pub fn is_wave_track_allowed(t: &Track, category_id: &str) -> bool {
 pub fn artist_names_norm(artist: &str) -> Vec<String> {
     let mut out = Vec::new();
     for (name, _, _) in split_artist_chips(artist, "") {
-        let mut head = name;
+        let mut rest = name.to_lowercase();
         for sep in [" feat. ", " ft. ", " feat ", " ft ", " x "] {
-            if let Some(pos) = head.to_lowercase().find(sep) {
-                let left = normalize_text(&head[..pos]);
+            while let Some(pos) = rest.find(sep) {
+                let left = normalize_text(&rest[..pos]);
                 if !left.is_empty() && !out.contains(&left) {
                     out.push(left);
                 }
-                head = head[pos + sep.len()..].to_string();
+                rest = rest[pos + sep.len()..].to_string();
             }
         }
-        let norm = normalize_text(&head);
+        let norm = normalize_text(&rest);
         if !norm.is_empty() && !out.contains(&norm) {
             out.push(norm);
         }
@@ -569,6 +569,8 @@ pub fn parse_playlist_json(raw: &str) -> Result<Vec<Track>, String> {
         }
         t.title = strip_ru_translation(&clean_display_title(&t.title));
         t.artist = clean_display_title(&t.artist);
+        t.cached = false;
+        t.local_path = None;
         if t.waveform_76.is_empty() && !t.waveform_48.is_empty() {
             t.waveform_76 = resample_waveform(&t.waveform_48, 76);
         }
@@ -796,5 +798,13 @@ mod tests {
         assert_eq!(chunks[0].1, (9..=16).collect::<Vec<_>>());
         assert_eq!(chunks[1].0, (17..=20).collect::<Vec<_>>());
         assert!(chunks[1].1.is_empty());
+    }
+
+    #[test]
+    fn artist_names_norm_handles_unicode_case_expansion_and_feats() {
+        let parts = artist_names_norm("İbrahim Tatlıses feat. MACAN x Полка");
+        assert!(parts.iter().any(|p| p == "macan"));
+        assert!(parts.iter().any(|p| p == "полка"));
+        assert!(!parts.is_empty());
     }
 }

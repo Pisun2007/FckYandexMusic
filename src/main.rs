@@ -260,6 +260,7 @@ fn apply_window_corners(hwnd_ptr: *mut std::ffi::c_void, maximized: bool) {
     #[link(name = "gdi32")]
     unsafe extern "system" {
         fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> isize;
+        fn DeleteObject(ho: isize) -> i32;
     }
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWCP_DONOTROUND: u32 = 1;
@@ -283,7 +284,9 @@ fn apply_window_corners(hwnd_ptr: *mut std::ffi::c_void, maximized: bool) {
                 let dia = ((16 * dpi + 48) / 96).max(16);
                 let rgn = CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, dia, dia);
                 if rgn != 0 {
-                    let _ = SetWindowRgn(hwnd, rgn, 1);
+                    if SetWindowRgn(hwnd, rgn, 1) == 0 {
+                        let _ = DeleteObject(rgn);
+                    }
                 }
             }
         }
@@ -534,7 +537,9 @@ fn position_tray_popup_win32(hwnd_ptr: *mut std::ffi::c_void, popup_w: i32, popu
         }
         let work = mi.rc_work;
         let x = (pt.x - w / 2).clamp(work.left + 8, (work.right - w - 8).max(work.left + 8));
-        let y = if pt.y + h + 18 > work.bottom {
+        let y = if pt.y - h - 18 < work.top {
+            (pt.y + 18).min((work.bottom - h - 8).max(work.top + 8))
+        } else if pt.y + h + 18 > work.bottom {
             (work.bottom - h - 18).max(work.top + 8)
         } else {
             (pt.y - h - 18).max(work.top + 8)
@@ -554,8 +559,10 @@ fn is_hwnd_foreground(hwnd_ptr: *mut std::ffi::c_void) -> bool {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetForegroundWindow() -> isize;
+        fn IsIconic(h_wnd: isize) -> i32;
     }
-    unsafe { GetForegroundWindow() == hwnd_ptr as isize }
+    let hwnd = hwnd_ptr as isize;
+    unsafe { GetForegroundWindow() == hwnd && IsIconic(hwnd) == 0 }
 }
 
 #[cfg(not(windows))]
@@ -901,6 +908,8 @@ struct AppState {
     tracks: HashMap<String, Track>,
     wave_keys: Vec<String>,
     wave_fetched_keys: HashSet<String>,
+    wave_fetched_order: HashMap<String, usize>,
+    history_playlist_keys: Vec<String>,
     search_result_keys: Vec<String>,
     playback_ctx: PlaybackContext,
     current_key: Option<String>,
@@ -922,6 +931,10 @@ struct AppState {
     volume: f32,
     is_muted: bool,
     window_hidden: bool,
+    window_focused: bool,
+    pending_ui_dirty: bool,
+    auth_gen: Arc<AtomicU64>,
+    last_blocked_artist: Option<(String, Option<String>)>,
     active_page: i32,
     nav_history: Vec<i32>,
     nav_index: usize,
@@ -937,6 +950,7 @@ struct AppState {
     wave_page: u32,
     wave_play_on_ready: bool,
     wave_refill_mode: bool,
+    wave_topup_attempts: u8,
     wave_seen_prev: HashSet<String>,
     wave_played_keys: HashSet<String>,
     wave_played_pairs: HashSet<String>,
@@ -1225,27 +1239,38 @@ impl AppState {
         let seed = self.wave_session_seed;
         let is_ru_wave = self.active_wave_id == "ru-top";
         let is_world_wave = self.active_wave_id == "world-top";
+        let preserve_rotor_order = !self.wave_fetched_order.is_empty() && self.active_wave_id != "forgotten";
         let mut ranked: Vec<(f32, String)> = pool
             .into_values()
             .map(|t| {
-                let mut score = (dedup_rank(t) as f32) * 0.001;
+                let mut score = if preserve_rotor_order {
+                    if let Some(&pos) = self.wave_fetched_order.get(&t.key) {
+                        1000.0 - (pos as f32) * 2.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    (dedup_rank(t) as f32) * 0.001
+                };
                 if let Some(&aw) = artist_w.get(&normalize_text(&t.artist)) {
-                    score += aw * 2.5;
+                    score += (aw * 0.8).clamp(-8.0, 6.0);
                 }
                 if let Some(&gw) = genre_w.get(&normalize_text(&t.genre)) {
-                    score += gw * 1.5;
+                    score += (gw * 0.5).clamp(-4.0, 4.0);
                 }
-                if t.liked {
-                    score += 3.0;
-                }
-                if t.release_year >= 2024 {
-                    score += 6.0;
-                } else if t.release_year >= 2021 {
-                    score += 4.0;
-                } else if t.release_year >= 2016 {
-                    score += 1.5;
-                } else if t.release_year > 0 && t.release_year < 2012 {
-                    score -= 4.5;
+                if !preserve_rotor_order {
+                    if t.liked {
+                        score += 3.0;
+                    }
+                    if t.release_year >= 2024 {
+                        score += 6.0;
+                    } else if t.release_year >= 2021 {
+                        score += 4.0;
+                    } else if t.release_year >= 2016 {
+                        score += 1.5;
+                    } else if t.release_year > 0 && t.release_year < 2012 {
+                        score -= 4.5;
+                    }
                 }
                 let has_cyr = contains_cyrillic(&t.title) || contains_cyrillic(&t.artist);
                 if is_ru_wave && has_cyr {
@@ -1254,20 +1279,19 @@ impl AppState {
                 if is_world_wave && !has_cyr {
                     score += 5.0;
                 }
-                if self.wave_fresh && t.cached {
-                    score += 0.25;
-                }
                 if self.active_wave_id == "forgotten" {
                     if let Some(&rank) = forgotten_order.get(&t.key) {
                         score += 100.0 - (rank as f32);
                     }
                 }
-                let mut h = seed ^ 0x9E37_79B9_7F4A_7C15;
-                for b in t.key.bytes() {
-                    h = h.wrapping_mul(6364136223846793005).wrapping_add(b as u64);
+                if !preserve_rotor_order {
+                    let mut h = seed ^ 0x9E37_79B9_7F4A_7C15;
+                    for b in t.key.bytes() {
+                        h = h.wrapping_mul(6364136223846793005).wrapping_add(b as u64);
+                    }
+                    let jitter = ((h >> 40) as f32) / ((1u64 << 24) as f32);
+                    score += jitter * 2.2;
                 }
-                let jitter = ((h >> 40) as f32) / ((1u64 << 24) as f32);
-                score += jitter * 2.2;
                 (score, t.key.clone())
             })
             .collect();
@@ -1577,7 +1601,7 @@ impl AppState {
                 }
                 Some(t)
             })
-            .take(24)
+            .take(6)
             .map(|t| self.to_item(t))
             .collect();
         ui.set_upcoming_tracks(ModelRc::new(VecModel::from(upcoming_items)));
@@ -1728,6 +1752,18 @@ impl AppState {
         ui.set_album_view_title(SharedString::from(self.album_page.title.as_str()));
         ui.set_album_view_artist(SharedString::from(self.album_page.artist.as_str()));
         ui.set_album_view_artist_id(SharedString::from(self.album_page.artist_id.as_str()));
+        let alb_chips: Vec<ArtistChip> = models::split_artist_chips(
+            self.album_page.artist.as_str(),
+            self.album_page.artist_id.as_str(),
+        )
+        .into_iter()
+        .map(|(name, id, sep)| ArtistChip {
+            name: SharedString::from(name),
+            id: SharedString::from(id),
+            sep: SharedString::from(sep),
+        })
+        .collect();
+        ui.set_album_view_artists(ModelRc::new(VecModel::from(alb_chips)));
         ui.set_album_view_type(SharedString::from(self.album_page.release_type.as_str()));
         ui.set_album_view_year(self.album_page.year);
         ui.set_album_view_track_count(self.album_page.track_count);
@@ -1962,8 +1998,20 @@ impl AppState {
                 .into_iter()
                 .map(|t| t.key.clone())
                 .collect(),
-            PlaybackContext::HistoryListened => self.db.recent_listened_keys(100),
-            PlaybackContext::HistorySearch => self.db.recent_search_played_keys(100),
+            PlaybackContext::HistoryListened => {
+                if !self.history_playlist_keys.is_empty() {
+                    self.history_playlist_keys.clone()
+                } else {
+                    self.db.recent_listened_keys(100)
+                }
+            }
+            PlaybackContext::HistorySearch => {
+                if !self.history_playlist_keys.is_empty() {
+                    self.history_playlist_keys.clone()
+                } else {
+                    self.db.recent_search_played_keys(100)
+                }
+            }
             PlaybackContext::Search => self.search_result_keys.clone(),
             PlaybackContext::Artist => self.artist_page.top_tracks.iter().map(|t| t.key.clone()).collect(),
             PlaybackContext::Album => self.album_page.tracks.iter().map(|t| t.key.clone()).collect(),
@@ -2164,13 +2212,13 @@ impl AppState {
 thread_local! {
     static COVER_RESULTS: RefCell<Vec<(String, Option<PathBuf>)>> = RefCell::new(Vec::new());
     static CACHE_COMMITS: RefCell<Vec<(String, PathBuf)>> = RefCell::new(Vec::new());
-    static WAVE_RESULTS: RefCell<Option<(u64, Result<Vec<Track>, String>)>> = RefCell::new(None);
-    static SEARCH_RESULTS: RefCell<Option<(u64, String, Result<Vec<Track>, String>)>> = RefCell::new(None);
-    static LYRICS_RESULTS: RefCell<Option<(u64, String, Result<Option<LyricsPayload>, String>)>> = RefCell::new(None);
+    static WAVE_RESULTS: RefCell<Vec<(u64, Result<Vec<Track>, String>)>> = RefCell::new(Vec::new());
+    static SEARCH_RESULTS: RefCell<Vec<(u64, String, Result<Vec<Track>, String>)>> = RefCell::new(Vec::new());
+    static LYRICS_RESULTS: RefCell<Vec<(u64, String, Result<Option<LyricsPayload>, String>)>> = RefCell::new(Vec::new());
     static LOCAL_SCAN_RESULTS: RefCell<Option<Vec<Track>>> = RefCell::new(None);
-    static ARTIST_RESULTS: RefCell<Option<(u64, Result<ArtistPageData, String>)>> = RefCell::new(None);
-    static ALBUM_RESULTS: RefCell<Option<(u64, Result<AlbumPageData, String>)>> = RefCell::new(None);
-    static FCK_RESULTS: RefCell<Option<(u64, Result<(), String>)>> = RefCell::new(None);
+    static ARTIST_RESULTS: RefCell<Vec<(u64, Result<ArtistPageData, String>)>> = RefCell::new(Vec::new());
+    static ALBUM_RESULTS: RefCell<Vec<(u64, Result<AlbumPageData, String>)>> = RefCell::new(Vec::new());
+    static FCK_RESULTS: RefCell<Vec<(u64, Result<(), String>)>> = RefCell::new(Vec::new());
     static AUTH_RESULTS: RefCell<Vec<AuthResultMsg>> = RefCell::new(Vec::new());
     static WAVEFORM_RESULTS: RefCell<Vec<(String, Vec<f32>, i32)>> = RefCell::new(Vec::new());
     static PLAYLIST_IMPORT_RESULTS: RefCell<Vec<Result<(String, Vec<Track>), String>>> =
@@ -2185,6 +2233,7 @@ enum AuthResultOrigin {
 }
 
 struct AuthResultMsg {
+    req_gen: u64,
     token: String,
     origin: AuthResultOrigin,
     res: Result<yandex::AccountInfo, TokenCheckError>,
@@ -2330,7 +2379,8 @@ fn start_playing_track(
 
     let (prev_feedback, start_feedback) = {
         let s = st.borrow();
-        let pf = if auto_skip_penalty && prev_elapsed > 1 && prev_elapsed < 30 {
+        let in_wave = s.playback_ctx == PlaybackContext::Wave;
+        let pf = if in_wave && auto_skip_penalty && prev_elapsed > 1 && prev_elapsed < 30 {
             prev_track_info.as_ref().and_then(|(pk, _, _, liked)| {
                 if pk != &track.key && !liked {
                     s.tracks
@@ -2344,7 +2394,7 @@ fn start_playing_track(
         } else {
             None
         };
-        let sf = (track.source == "yandex" && !track.source_id.is_empty())
+        let sf = (in_wave && track.source == "yandex" && !track.source_id.is_empty())
             .then(|| (s.active_wave_id.clone(), track.source_id.clone()));
         (pf, sf)
     };
@@ -2392,7 +2442,7 @@ fn start_playing_track(
             let _ = cache_enabled;
             {
                 let mut s = st.borrow_mut();
-                s.audio.send(AudioCmd::Pause);
+                s.audio.send(AudioCmd::Stop);
                 s.is_buffering = true;
                 s.buffering_started_at = Some(Instant::now());
             }
@@ -2444,7 +2494,7 @@ fn start_playing_track(
         s.refresh_ui(ui);
         s.playback_ctx == PlaybackContext::Wave
             && !s.wave_loading
-            && (s.remaining_wave_tracks() <= 8 || s.unplayed_wave_tracks() <= 5)
+            && (s.remaining_wave_tracks() <= 10 || s.unplayed_wave_tracks() <= 6)
     };
     if need_more_wave {
         {
@@ -2505,7 +2555,7 @@ mod futures_stream_helper {
             }
         }
         if let Some(all_bytes) = sb.take_bytes_if_complete() {
-            let wf_bytes = all_bytes.clone();
+            let wf_bytes = Arc::clone(&all_bytes);
             let wf_key = track_key.clone();
             let wf_ext = ext.clone();
             std::thread::spawn(move || {
@@ -2518,18 +2568,23 @@ mod futures_stream_helper {
             if allow_cache {
                 let tmp = cache.temp_audio_path(&track_key, &ext);
                 let final_p = cache.audio_path(&track_key, &ext);
-                if fs::write(&tmp, &all_bytes).is_ok() {
-                    if fs::rename(&tmp, &final_p).is_ok() {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            CACHE_COMMITS.with(|cc| {
-                                cc.borrow_mut().push((track_key, final_p));
+                let save_bytes = all_bytes;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if fs::write(&tmp, save_bytes.as_slice()).is_ok() {
+                        let _ = fs::remove_file(&final_p);
+                        if fs::rename(&tmp, &final_p).is_ok() {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                CACHE_COMMITS.with(|cc| {
+                                    cc.borrow_mut().push((track_key, final_p));
+                                });
+                                let _ = ui_w;
                             });
-                            let _ = ui_w;
-                        });
-                    } else {
-                        let _ = fs::remove_file(&tmp);
+                        } else {
+                            let _ = fs::remove_file(&tmp);
+                        }
                     }
-                }
+                })
+                .await;
             }
         }
     }
@@ -2639,7 +2694,7 @@ fn trigger_lyrics_fetch(st: &Rc<RefCell<AppState>>, _ui: &MainWindow, track: &Tr
         let res = fetch_lyrics(&http, &title, &artist, dur).await;
         let _ = slint::invoke_from_event_loop(move || {
             LYRICS_RESULTS.with(|lr| {
-                *lr.borrow_mut() = Some((req_gen, key, res));
+                lr.borrow_mut().push((req_gen, key, res));
             });
         });
     });
@@ -2653,6 +2708,9 @@ fn trigger_wave_fetch(st: &Rc<RefCell<AppState>>, ui: &MainWindow, play_on_ready
         s.wave_error.clear();
         s.wave_play_on_ready = play_on_ready;
         s.wave_refill_mode = is_refill;
+        if !is_refill {
+            s.wave_topup_attempts = 0;
+        }
         let la_ids = s.db.top_liked_artist_ids(8);
         let lg = s.db.top_liked_genres(4);
         let blocked = s.db.blocked_artists();
@@ -2690,7 +2748,7 @@ fn trigger_wave_fetch(st: &Rc<RefCell<AppState>>, ui: &MainWindow, play_on_ready
             .await;
         let _ = slint::invoke_from_event_loop(move || {
             WAVE_RESULTS.with(|wr| {
-                *wr.borrow_mut() = Some((req_gen, res));
+                wr.borrow_mut().push((req_gen, res));
             });
         });
     });
@@ -2708,7 +2766,7 @@ fn trigger_fck_refresh(st: &Rc<RefCell<AppState>>, ui: &MainWindow) {
     rt.spawn(async move {
         let res = client.refresh_fck().await;
         let _ = slint::invoke_from_event_loop(move || {
-            FCK_RESULTS.with(|r| *r.borrow_mut() = Some((req_gen, res)));
+            FCK_RESULTS.with(|r| r.borrow_mut().push((req_gen, res)));
         });
     });
 }
@@ -2760,7 +2818,7 @@ fn trigger_search(st: &Rc<RefCell<AppState>>, ui: &MainWindow, query: &str) {
         let res = client.search(&q, local_matches).await;
         let _ = slint::invoke_from_event_loop(move || {
             SEARCH_RESULTS.with(|sr| {
-                *sr.borrow_mut() = Some((req_gen, q, res));
+                sr.borrow_mut().push((req_gen, q, res));
             });
         });
     });
@@ -2927,6 +2985,8 @@ fn main() -> Result<(), slint::PlatformError> {
         tracks: tracks_map,
         wave_keys: Vec::new(),
         wave_fetched_keys: HashSet::new(),
+        wave_fetched_order: HashMap::new(),
+        history_playlist_keys: Vec::new(),
         search_result_keys: Vec::new(),
         playback_ctx: PlaybackContext::Wave,
         current_key: restored_current_key,
@@ -2948,6 +3008,10 @@ fn main() -> Result<(), slint::PlatformError> {
         volume: saved_vol,
         is_muted: false,
         window_hidden: false,
+        window_focused: true,
+        pending_ui_dirty: false,
+        auth_gen: Arc::new(AtomicU64::new(0)),
+        last_blocked_artist: None,
         active_page: 0,
         nav_history: vec![0],
         nav_index: 0,
@@ -2963,6 +3027,7 @@ fn main() -> Result<(), slint::PlatformError> {
         wave_page: initial_wave_page,
         wave_play_on_ready: false,
         wave_refill_mode: false,
+        wave_topup_attempts: 0,
         wave_seen_prev,
         wave_played_keys: HashSet::new(),
         wave_played_pairs: HashSet::new(),
@@ -3199,7 +3264,9 @@ fn main() -> Result<(), slint::PlatformError> {
             if si_pump.poll_activated() {
                 rm_pump();
             }
+            let mut regained_focus = false;
             if !st.borrow().window_hidden {
+                let mut now_focused = true;
                 w.window().with_winit_window(|ww| {
                     let sz = ww.inner_size();
                     let mx = ww.is_maximized();
@@ -3210,9 +3277,17 @@ fn main() -> Result<(), slint::PlatformError> {
                             apply_window_corners(hp, mx);
                         }
                     }
+                    if let Some(hp) = winit_hwnd_ptr(ww) {
+                        now_focused = is_hwnd_foreground(hp);
+                    }
                 });
+                let mut s = st.borrow_mut();
+                if now_focused && !s.window_focused {
+                    regained_focus = true;
+                }
+                s.window_focused = now_focused;
             }
-            let mut dirty = false;
+            let mut dirty = regained_focus;
 
             let mut ended_auto = false;
             loop {
@@ -3295,6 +3370,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 s.fck_failed_for_current = true;
                                 s.active_is_fck_replacement = false;
                                 s.is_buffering = true;
+                                s.buffering_started_at = Some(Instant::now());
                                 match s.tracks.get(&track_key).map(|t| t.source_id.clone()) {
                                     Some(sid) if !sid.is_empty() => FallbackKind::FckToOriginal(sid),
                                     _ => FallbackKind::Fail,
@@ -3309,16 +3385,26 @@ fn main() -> Result<(), slint::PlatformError> {
                                 if let Some(sid) = info {
                                     s.mp3_fallback_tried_for_current = true;
                                     s.is_buffering = true;
+                                    s.buffering_started_at = Some(Instant::now());
                                     FallbackKind::RetryMp3(sid)
                                 } else {
                                     s.is_buffering = false;
+                                    s.buffering_started_at = None;
                                     s.is_playing = false;
+                                    let pos_ms = s.audio.position_ms();
+                                    if let Some(m) = &mut s.media {
+                                        m.update_playback(false, pos_ms);
+                                    }
                                     FallbackKind::Fail
                                 }
                             } else {
                                 s.is_buffering = false;
                                 s.buffering_started_at = None;
                                 s.is_playing = false;
+                                let pos_ms = s.audio.position_ms();
+                                if let Some(m) = &mut s.media {
+                                    m.update_playback(false, pos_ms);
+                                }
                                 FallbackKind::Fail
                             }
                         };
@@ -3331,7 +3417,15 @@ fn main() -> Result<(), slint::PlatformError> {
                                 };
                                 let key_c = track_key.clone();
                                 rt.spawn(async move {
-                                    let res = client.resolve_stream(&sid).await;
+                                    let res = match tokio::time::timeout(
+                                        Duration::from_secs(12),
+                                        client.resolve_stream(&sid),
+                                    )
+                                    .await
+                                    {
+                                        Ok(r) => r,
+                                        Err(_) => Err("Таймаут получения аудиопотока (12 с)".to_string()),
+                                    };
                                     let _ = slint::invoke_from_event_loop(move || {
                                         STREAM_RESOLVE_RESULTS.with(|q| q.borrow_mut().push((pg, key_c, res)));
                                     });
@@ -3345,7 +3439,15 @@ fn main() -> Result<(), slint::PlatformError> {
                                 };
                                 let key_c = track_key.clone();
                                 rt.spawn(async move {
-                                    let res = client.resolve_stream_mp3(&sid).await;
+                                    let res = match tokio::time::timeout(
+                                        Duration::from_secs(12),
+                                        client.resolve_stream_mp3(&sid),
+                                    )
+                                    .await
+                                    {
+                                        Ok(r) => r,
+                                        Err(_) => Err("Таймаут получения MP3-потока (12 с)".to_string()),
+                                    };
                                     let _ = slint::invoke_from_event_loop(move || {
                                         STREAM_RESOLVE_RESULTS.with(|q| q.borrow_mut().push((pg, key_c, res)));
                                     });
@@ -3363,8 +3465,9 @@ fn main() -> Result<(), slint::PlatformError> {
             if ended_auto {
                 let (repeat, cur_k, next_k, finished_fb) = {
                     let s = st.borrow();
+                    let in_wave = s.playback_ctx == PlaybackContext::Wave;
                     let fb = s.current_track().and_then(|t| {
-                        (t.source == "yandex" && !t.source_id.is_empty()).then(|| {
+                        (in_wave && t.source == "yandex" && !t.source_id.is_empty()).then(|| {
                             (s.active_wave_id.clone(), t.source_id.clone(), t.duration_secs.max(0) as f32)
                         })
                     });
@@ -3418,7 +3521,12 @@ fn main() -> Result<(), slint::PlatformError> {
             let new_cached: Vec<(String, PathBuf)> = CACHE_COMMITS.with(|cc| cc.borrow_mut().drain(..).collect());
             for (k, p) in new_cached {
                 let mut s = st.borrow_mut();
-                s.cache.commit_audio(&s.db, &k, &p);
+                let evicted = s.cache.commit_audio(&s.db, &k, &p);
+                for ek in evicted {
+                    if let Some(et) = s.tracks.get_mut(&ek) {
+                        et.cached = false;
+                    }
+                }
                 if let Some(t) = s.tracks.get_mut(&k) {
                     t.cached = true;
                 }
@@ -3429,15 +3537,24 @@ fn main() -> Result<(), slint::PlatformError> {
                 let mut s = st.borrow_mut();
                 s.local_count = local_tracks.len() as i32;
                 let mut local_keys = Vec::with_capacity(local_tracks.len());
+                let mut valid_local_set = HashSet::with_capacity(local_tracks.len());
                 for mut t in local_tracks {
-                    let _ = s.db.upsert_track(&t);
                     if let Some(ex) = s.tracks.get(&t.key) {
                         t.liked = ex.liked;
                         t.disliked = ex.disliked;
+                        if !ex.waveform_48.is_empty() {
+                            t.waveform_48 = ex.waveform_48.clone();
+                            t.waveform_76 = ex.waveform_76.clone();
+                            t.loudness_gain = ex.loudness_gain;
+                        }
                     }
+                    let _ = s.db.upsert_track(&t);
+                    valid_local_set.insert(t.key.clone());
                     local_keys.push(t.key.clone());
                     s.tracks.insert(t.key.clone(), t);
                 }
+                s.tracks.retain(|k, t| t.local_path.is_none() || valid_local_set.contains(k));
+                s.db.delete_missing_local_tracks(&valid_local_set);
                 if s.wave_keys.is_empty() {
                     s.rebuild_wave_ranking();
                 } else if s.playback_ctx == PlaybackContext::Wave {
@@ -3447,10 +3564,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 dirty = true;
             }
 
-            if let Some((req_gen, res)) = WAVE_RESULTS.with(|wr| wr.borrow_mut().take()) {
+            let wave_msgs: Vec<(u64, Result<Vec<Track>, String>)> =
+                WAVE_RESULTS.with(|wr| wr.borrow_mut().drain(..).collect());
+            for (req_gen, res) in wave_msgs {
                 let latest = st.borrow().wave_gen.load(Ordering::SeqCst);
                 if req_gen == latest {
                     let mut start_key_now: Option<String> = None;
+                    let mut need_topup_now = false;
                     {
                         let mut s = st.borrow_mut();
                         s.wave_loading = false;
@@ -3460,10 +3580,12 @@ fn main() -> Result<(), slint::PlatformError> {
                         s.wave_refill_mode = false;
                         match res {
                             Ok(items) => {
+                                let got_any = !items.is_empty();
                                 let prev_cur = s.current_key.clone();
                                 let mut fetched_keys = Vec::with_capacity(items.len());
                                 let mut fetched_set = HashSet::with_capacity(items.len());
-                                for mut t in items {
+                                let mut fetched_order = HashMap::with_capacity(items.len());
+                                for (idx, mut t) in items.into_iter().enumerate() {
                                     let _ = s.db.upsert_track(&t);
                                     if let Some(ex) = s.tracks.get(&t.key) {
                                         t.liked = ex.liked;
@@ -3474,6 +3596,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                             t.waveform_76 = ex.waveform_76.clone();
                                         }
                                     }
+                                    fetched_order.entry(t.key.clone()).or_insert(idx);
                                     fetched_keys.push(t.key.clone());
                                     fetched_set.insert(t.key.clone());
                                     s.tracks.insert(t.key.clone(), t);
@@ -3485,6 +3608,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 } else {
                                     if !fetched_set.is_empty() {
                                         s.wave_fetched_keys = fetched_set;
+                                        s.wave_fetched_order = fetched_order;
                                     }
                                     s.rebuild_wave_ranking();
 
@@ -3526,6 +3650,18 @@ fn main() -> Result<(), slint::PlatformError> {
                                     }
                                 }
                                 s.ensure_covers_loaded(ui_w.clone(), &st);
+                                if got_any
+                                    && start_key_now.is_none()
+                                    && s.playback_ctx == PlaybackContext::Wave
+                                    && s.remaining_wave_tracks() < 6
+                                    && s.wave_topup_attempts < 2
+                                {
+                                    s.wave_topup_attempts += 1;
+                                    s.wave_page = s.wave_page.wrapping_add(1).max(1);
+                                    need_topup_now = true;
+                                } else if s.remaining_wave_tracks() >= 6 {
+                                    s.wave_topup_attempts = 0;
+                                }
                             }
                             Err(e) => {
                                 s.wave_error = e;
@@ -3536,11 +3672,16 @@ fn main() -> Result<(), slint::PlatformError> {
                         start_playing_track(&st, &w, &tt, nk, false, false);
                         return;
                     }
+                    if need_topup_now {
+                        trigger_wave_fetch(&st, &w, false, true);
+                    }
                     dirty = true;
                 }
             }
 
-            if let Some((req_gen, q, res)) = SEARCH_RESULTS.with(|sr| sr.borrow_mut().take()) {
+            let search_msgs: Vec<(u64, String, Result<Vec<Track>, String>)> =
+                SEARCH_RESULTS.with(|sr| sr.borrow_mut().drain(..).collect());
+            for (req_gen, q, res) in search_msgs {
                 let latest = st.borrow().search_gen.load(Ordering::SeqCst);
                 if req_gen == latest {
                     let mut s = st.borrow_mut();
@@ -3550,6 +3691,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             if items.is_empty() {
                                 s.db.set_negative_cache(&normalize_text(&q), 900);
                             }
+                            let blocked = s.db.blocked_artists();
                             let mut keys = Vec::new();
                             for mut t in items {
                                 let _ = s.db.upsert_track(&t);
@@ -3557,8 +3699,18 @@ fn main() -> Result<(), slint::PlatformError> {
                                     t.liked = ex.liked;
                                     t.disliked = ex.disliked;
                                     t.cached = ex.cached;
+                                    if !ex.waveform_48.is_empty() {
+                                        t.waveform_48 = ex.waveform_48.clone();
+                                        t.waveform_76 = ex.waveform_76.clone();
+                                        t.loudness_gain = ex.loudness_gain;
+                                    }
                                 }
-                                keys.push(t.key.clone());
+                                let is_blocked = artist_names_norm(&t.artist)
+                                    .iter()
+                                    .any(|a| blocked.contains(a));
+                                if !is_blocked {
+                                    keys.push(t.key.clone());
+                                }
                                 s.tracks.insert(t.key.clone(), t);
                             }
                             s.search_result_keys = keys;
@@ -3574,15 +3726,18 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             }
 
-            if let Some((req_gen, track_key, res)) = LYRICS_RESULTS.with(|lr| lr.borrow_mut().take()) {
+            let lyrics_msgs: Vec<(u64, String, Result<Option<LyricsPayload>, String>)> =
+                LYRICS_RESULTS.with(|lr| lr.borrow_mut().drain(..).collect());
+            for (req_gen, track_key, res) in lyrics_msgs {
                 let latest = st.borrow().lyrics_gen.load(Ordering::SeqCst);
                 if req_gen == latest {
                     let mut s = st.borrow_mut();
                     s.lyrics_loading = false;
                     match res {
                         Ok(Some(payload)) => {
-                            if let Some(t) = s.tracks.get(&track_key) {
-                                let pk = canonical_pair_key(&t.title, &t.artist);
+                            if let Some(t) = s.tracks.get(&track_key).cloned() {
+                                let (disp, _) = s.sources.display_track(&t);
+                                let pk = canonical_pair_key(&disp.title, &disp.artist);
                                 s.db.save_cached_lyrics(&pk, &payload);
                             }
                             s.current_lyrics = payload;
@@ -3601,7 +3756,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             }
 
-            if let Some((req_gen, res)) = ARTIST_RESULTS.with(|ar| ar.borrow_mut().take()) {
+            let artist_msgs: Vec<(u64, Result<ArtistPageData, String>)> =
+                ARTIST_RESULTS.with(|ar| ar.borrow_mut().drain(..).collect());
+            for (req_gen, res) in artist_msgs {
                 let latest = st.borrow().artist_gen.load(Ordering::SeqCst);
                 if req_gen == latest {
                     let mut s = st.borrow_mut();
@@ -3671,7 +3828,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             }
 
-            if let Some((req_gen, res)) = ALBUM_RESULTS.with(|ar| ar.borrow_mut().take()) {
+            let album_msgs: Vec<(u64, Result<AlbumPageData, String>)> =
+                ALBUM_RESULTS.with(|ar| ar.borrow_mut().drain(..).collect());
+            for (req_gen, res) in album_msgs {
                 let latest = st.borrow().album_gen.load(Ordering::SeqCst);
                 if req_gen == latest {
                     let mut s = st.borrow_mut();
@@ -3768,6 +3927,10 @@ fn main() -> Result<(), slint::PlatformError> {
                             s.is_buffering = false;
                             s.buffering_started_at = None;
                             s.is_playing = false;
+                            let pos_ms = s.audio.position_ms();
+                            if let Some(m) = &mut s.media {
+                                m.update_playback(false, pos_ms);
+                            }
                         }
                         show_toast(&w, &tt, &format!("Не удалось получить поток: {}", e), false);
                         dirty = true;
@@ -3778,6 +3941,10 @@ fn main() -> Result<(), slint::PlatformError> {
             let auth_msgs: Vec<AuthResultMsg> =
                 AUTH_RESULTS.with(|r| r.borrow_mut().drain(..).collect());
             for msg in auth_msgs {
+                let latest_auth = st.borrow().auth_gen.load(Ordering::SeqCst);
+                if msg.req_gen != latest_auth {
+                    continue;
+                }
                 match msg.origin {
                     AuthResultOrigin::Gate { save_on_ok } => {
                         w.set_auth_checking(false);
@@ -3856,7 +4023,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     if dur > 0 && t.duration_secs == 0 {
                         t.duration_secs = dur;
                     }
-                    s.db.update_track_waveform_and_gain(&wk, &peaks_48, 1.0, dur);
+                    let gain = t.loudness_gain;
+                    s.db.update_track_waveform_and_gain(&wk, &peaks_48, gain, dur);
                 }
                 if s.current_key.as_deref() == Some(wk.as_str()) {
                     dirty = true;
@@ -3925,7 +4093,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             }
 
-            if let Some((req_gen, res)) = FCK_RESULTS.with(|r| r.borrow_mut().take()) {
+            let fck_msgs: Vec<(u64, Result<(), String>)> =
+                FCK_RESULTS.with(|r| r.borrow_mut().drain(..).collect());
+            for (req_gen, res) in fck_msgs {
                 let latest = st.borrow().fck_gen.load(Ordering::SeqCst);
                 if req_gen == latest {
                     let (toast_msg, reload_covers) = {
@@ -3976,8 +4146,8 @@ fn main() -> Result<(), slint::PlatformError> {
                                 ww.set_visible(true);
                                 ww.focus_window();
                                 if let Some(hp) = winit_hwnd_ptr(ww) {
-                                    apply_window_corners(hp, false);
                                     position_tray_popup_win32(hp, 280, 184);
+                                    apply_window_corners(hp, false);
                                 }
                                 ww.request_redraw();
                             });
@@ -4030,6 +4200,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     s.is_buffering = false;
                     s.buffering_started_at = None;
                     s.is_playing = false;
+                    if let Some(m) = &mut s.media {
+                        m.update_playback(false, 0);
+                    }
                     dirty = true;
                     true
                 } else {
@@ -4043,8 +4216,22 @@ fn main() -> Result<(), slint::PlatformError> {
             if dirty && *tof_pump.borrow() {
                 sync_pump();
             }
-            if dirty && !st.borrow().window_hidden {
-                st.borrow().refresh_ui(&w);
+            let (win_hidden, win_focused, pending_dirty) = {
+                let s = st.borrow();
+                (s.window_hidden, s.window_focused, s.pending_ui_dirty)
+            };
+            if dirty || pending_dirty {
+                if !win_hidden && win_focused {
+                    st.borrow_mut().pending_ui_dirty = false;
+                    st.borrow().refresh_ui(&w);
+                    if regained_focus {
+                        w.window().with_winit_window(|ww| {
+                            ww.request_redraw();
+                        });
+                    }
+                } else {
+                    st.borrow_mut().pending_ui_dirty = true;
+                }
             }
         });
     }
@@ -4056,7 +4243,7 @@ fn main() -> Result<(), slint::PlatformError> {
         progress_timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
             let Some(w) = ui_w.upgrade() else { return };
             let s = st.borrow();
-            if s.window_hidden || !s.is_playing {
+            if s.window_hidden || !s.window_focused || !s.is_playing {
                 return;
             }
             if w.get_fullscreen_open() && w.get_fullscreen_mode() == 2 {
@@ -4083,7 +4270,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             let s = st.borrow();
-            if s.window_hidden || !s.is_playing {
+            if s.window_hidden || !s.window_focused || !s.is_playing {
                 return;
             }
             if let Some(cur) = s.current_track() {
@@ -4119,9 +4306,9 @@ fn main() -> Result<(), slint::PlatformError> {
             if s.nav_index > 0 {
                 s.nav_index -= 1;
                 s.active_page = s.nav_history[s.nav_index];
-                drop(s);
                 if let Some(w) = ui_w.upgrade() {
-                    st.borrow().refresh_ui(&w);
+                    s.ensure_covers_loaded(w.as_weak(), &st);
+                    s.refresh_ui(&w);
                 }
             }
         });
@@ -4134,9 +4321,9 @@ fn main() -> Result<(), slint::PlatformError> {
             if s.nav_index + 1 < s.nav_history.len() {
                 s.nav_index += 1;
                 s.active_page = s.nav_history[s.nav_index];
-                drop(s);
                 if let Some(w) = ui_w.upgrade() {
-                    st.borrow().refresh_ui(&w);
+                    s.ensure_covers_loaded(w.as_weak(), &st);
+                    s.refresh_ui(&w);
                 }
             }
         });
@@ -4242,22 +4429,43 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(k) = s.current_key.clone() else { return };
             let Some((title, artist, genre, now_liked)) = s.tracks.get_mut(&k).map(|t| {
                 t.liked = !t.liked;
+                if t.liked {
+                    t.disliked = false;
+                }
                 (t.title.clone(), t.artist.clone(), t.genre.clone(), t.liked)
             }) else {
                 return;
             };
+            for ct in s.artist_page.top_tracks.iter_mut() {
+                if ct.key == k {
+                    ct.liked = now_liked;
+                    if now_liked {
+                        ct.disliked = false;
+                    }
+                }
+            }
+            for ct in s.album_page.tracks.iter_mut() {
+                if ct.key == k {
+                    ct.liked = now_liked;
+                    if now_liked {
+                        ct.disliked = false;
+                    }
+                }
+            }
             let _ = s.db.set_like(&k, &artist, &genre, now_liked);
             if now_liked {
                 s.like_order = s.db.load_like_order();
-                if let Some(t) = s.tracks.get(&k) {
-                    if t.source == "yandex" && !t.source_id.is_empty() {
-                        let cat = s.active_wave_id.clone();
-                        let sid = t.source_id.clone();
-                        let src = s.sources.clone();
-                        let rt = Arc::clone(&s.rt);
-                        rt.spawn(async move {
-                            src.send_rotor_feedback(&cat, "like", Some(&sid), None).await;
-                        });
+                if s.playback_ctx == PlaybackContext::Wave {
+                    if let Some(t) = s.tracks.get(&k) {
+                        if t.source == "yandex" && !t.source_id.is_empty() {
+                            let cat = s.active_wave_id.clone();
+                            let sid = t.source_id.clone();
+                            let src = s.sources.clone();
+                            let rt = Arc::clone(&s.rt);
+                            rt.spawn(async move {
+                                src.send_rotor_feedback(&cat, "like", Some(&sid), None).await;
+                            });
+                        }
                     }
                 }
             } else {
@@ -4328,20 +4536,23 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     s.like_order.remove(&k);
                     let _ = s.db.set_dislike(&k, &artist, &genre, true);
-                    if let Some(t) = s.tracks.get(&k) {
-                        if t.source == "yandex" && !t.source_id.is_empty() {
-                            let cat = s.active_wave_id.clone();
-                            let sid = t.source_id.clone();
-                            let src = s.sources.clone();
-                            let rt = Arc::clone(&s.rt);
-                            rt.spawn(async move {
-                                src.send_rotor_feedback(&cat, "dislike", Some(&sid), None).await;
-                            });
+                    if s.playback_ctx == PlaybackContext::Wave {
+                        if let Some(t) = s.tracks.get(&k) {
+                            if t.source == "yandex" && !t.source_id.is_empty() {
+                                let cat = s.active_wave_id.clone();
+                                let sid = t.source_id.clone();
+                                let src = s.sources.clone();
+                                let rt = Arc::clone(&s.rt);
+                                rt.spawn(async move {
+                                    src.send_rotor_feedback(&cat, "dislike", Some(&sid), None).await;
+                                });
+                            }
                         }
                     }
+                    s.last_blocked_artist = None;
                     s.last_disliked = Some((k.clone(), Some(k.clone())));
-                    let nk = s.next_track_key();
                     s.remove_from_wave(&k, Some(&artist));
+                    let nk = s.next_track_key();
                     Err((title, nk))
                 }
             };
@@ -4369,18 +4580,40 @@ fn main() -> Result<(), slint::PlatformError> {
         let tt = Rc::clone(&toast_timer);
         ui.on_toast_undo(move || {
             let Some(w) = ui_w.upgrade() else { return };
-            let restore_k = {
+            let (blocked_undo, dislike_undo) = {
                 let mut s = st.borrow_mut();
-                let Some((dk, _)) = s.last_disliked.take() else { return };
-                if let Some(t) = s.tracks.get_mut(&dk) {
-                    t.disliked = false;
-                    let (artist, genre) = (t.artist.clone(), t.genre.clone());
-                    let _ = s.db.set_dislike(&dk, &artist, &genre, false);
+                if let Some((artist_name, was_cur)) = s.last_blocked_artist.take() {
+                    let _ = s.db.unblock_artist(&artist_name);
+                    s.refresh_ui(&w);
+                    (Some((artist_name, was_cur)), None)
+                } else if let Some((dk, was_cur)) = s.last_disliked.take() {
+                    if let Some(t) = s.tracks.get_mut(&dk) {
+                        t.disliked = false;
+                        let (artist, genre) = (t.artist.clone(), t.genre.clone());
+                        let _ = s.db.set_dislike(&dk, &artist, &genre, false);
+                    }
+                    for ct in s.artist_page.top_tracks.iter_mut() {
+                        if ct.key == dk {
+                            ct.disliked = false;
+                        }
+                    }
+                    for ct in s.album_page.tracks.iter_mut() {
+                        if ct.key == dk {
+                            ct.disliked = false;
+                        }
+                    }
+                    s.refresh_ui(&w);
+                    (None, Some((dk, was_cur)))
+                } else {
+                    (None, None)
                 }
-                dk
             };
             w.set_toast_visible(false);
-            start_playing_track(&st, &w, &tt, restore_k, false, false);
+            if let Some((_, Some(cur_k))) = blocked_undo {
+                start_playing_track(&st, &w, &tt, cur_k, false, false);
+            } else if let Some((dk, Some(_))) = dislike_undo {
+                start_playing_track(&st, &w, &tt, dk, false, false);
+            }
         });
     }
     {
@@ -4412,6 +4645,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         s.tracks.insert(k.clone(), c);
                     }
                 }
+                let was_disliked = s.tracks.get(&k).map(|t| t.disliked).unwrap_or(false);
                 let res = s.tracks.get_mut(&k).map(|t| {
                     t.liked = !t.liked;
                     if t.liked {
@@ -4422,17 +4656,21 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some((title, artist, genre, now_liked)) = res {
                     let _ = s.db.set_like(&k, &artist, &genre, now_liked);
                     if now_liked {
-                        let _ = s.db.set_dislike(&k, &artist, &genre, false);
+                        if was_disliked {
+                            let _ = s.db.set_dislike(&k, &artist, &genre, false);
+                        }
                         s.like_order = s.db.load_like_order();
-                        if let Some(t) = s.tracks.get(&k) {
-                            if t.source == "yandex" && !t.source_id.is_empty() {
-                                let cat = s.active_wave_id.clone();
-                                let sid = t.source_id.clone();
-                                let src = s.sources.clone();
-                                let rt = Arc::clone(&s.rt);
-                                rt.spawn(async move {
-                                    src.send_rotor_feedback(&cat, "like", Some(&sid), None).await;
-                                });
+                        if s.playback_ctx == PlaybackContext::Wave {
+                            if let Some(t) = s.tracks.get(&k) {
+                                if t.source == "yandex" && !t.source_id.is_empty() {
+                                    let cat = s.active_wave_id.clone();
+                                    let sid = t.source_id.clone();
+                                    let src = s.sources.clone();
+                                    let rt = Arc::clone(&s.rt);
+                                    rt.spawn(async move {
+                                        src.send_rotor_feedback(&cat, "like", Some(&sid), None).await;
+                                    });
+                                }
                             }
                         }
                     } else {
@@ -4537,20 +4775,23 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     s.like_order.remove(&k);
                     let _ = s.db.set_dislike(&k, &artist, &genre, true);
-                    if let Some(t) = s.tracks.get(&k) {
-                        if t.source == "yandex" && !t.source_id.is_empty() {
-                            let cat = s.active_wave_id.clone();
-                            let sid = t.source_id.clone();
-                            let src = s.sources.clone();
-                            let rt = Arc::clone(&s.rt);
-                            rt.spawn(async move {
-                                src.send_rotor_feedback(&cat, "dislike", Some(&sid), None).await;
-                            });
+                    if s.playback_ctx == PlaybackContext::Wave {
+                        if let Some(t) = s.tracks.get(&k) {
+                            if t.source == "yandex" && !t.source_id.is_empty() {
+                                let cat = s.active_wave_id.clone();
+                                let sid = t.source_id.clone();
+                                let src = s.sources.clone();
+                                let rt = Arc::clone(&s.rt);
+                                rt.spawn(async move {
+                                    src.send_rotor_feedback(&cat, "dislike", Some(&sid), None).await;
+                                });
+                            }
                         }
                     }
+                    s.last_blocked_artist = None;
                     s.last_disliked = Some((k.clone(), if is_cur { Some(k.clone()) } else { None }));
-                    let nk = if is_cur { s.next_track_key() } else { None };
                     s.remove_from_wave(&k, Some(&artist));
+                    let nk = if is_cur { s.next_track_key() } else { None };
                     Err((is_cur, title, nk))
                 }
             };
@@ -4676,8 +4917,25 @@ fn main() -> Result<(), slint::PlatformError> {
                     .next()
                     .map(|(n, _, _)| n)
                     .unwrap_or_else(|| tr.artist.clone());
-                let _ = s.db.block_artist(&primary_name);
-                if tr.source == "yandex" && !tr.source_id.is_empty() {
+                let primary_clean = {
+                    let low = primary_name.to_lowercase();
+                    let mut cut = primary_name.len();
+                    for sep in [" feat. ", " ft. ", " feat ", " ft ", " x "] {
+                        if let Some(pos) = low.find(sep) {
+                            cut = cut.min(pos);
+                        }
+                    }
+                    primary_name
+                        .get(..cut)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| primary_name.clone())
+                };
+                let _ = s.db.block_artist(&primary_clean);
+                if s.playback_ctx == PlaybackContext::Wave
+                    && tr.source == "yandex"
+                    && !tr.source_id.is_empty()
+                {
                     let cat = s.active_wave_id.clone();
                     let sid = tr.source_id.clone();
                     let src = s.sources.clone();
@@ -4687,9 +4945,14 @@ fn main() -> Result<(), slint::PlatformError> {
                     });
                 }
                 let is_cur = s.current_key.as_deref() == Some(k.as_str());
-                s.remove_from_wave(&k, Some(&primary_name));
+                s.last_disliked = None;
+                s.last_blocked_artist = Some((
+                    primary_clean.clone(),
+                    if is_cur { Some(k.clone()) } else { None },
+                ));
+                s.remove_from_wave(&k, Some(&primary_clean));
                 let nk = if is_cur { s.next_track_key() } else { None };
-                (primary_name, is_cur, nk)
+                (primary_clean, is_cur, nk)
             };
             if is_current {
                 if let Some(nk) = next_k {
@@ -4707,7 +4970,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 &w,
                 &tt,
                 &format!("Больше не рекомендуем: «{}»", artist_label),
-                false,
+                true,
             );
         });
     }
@@ -4723,8 +4986,10 @@ fn main() -> Result<(), slint::PlatformError> {
                         3 => PlaybackContext::Saved,
                         2 => {
                             if w.get_history_tab() == 1 {
+                                s.history_playlist_keys = s.db.recent_search_played_keys(100);
                                 PlaybackContext::HistorySearch
                             } else {
+                                s.history_playlist_keys = s.db.recent_listened_keys(100);
                                 PlaybackContext::HistoryListened
                             }
                         }
@@ -4781,7 +5046,7 @@ fn main() -> Result<(), slint::PlatformError> {
             rt.spawn(async move {
                 let res = fetch_artist_page(&client, &name, &aid).await;
                 let _ = slint::invoke_from_event_loop(move || {
-                    ARTIST_RESULTS.with(|ar| *ar.borrow_mut() = Some((req_gen, res)));
+                    ARTIST_RESULTS.with(|ar| ar.borrow_mut().push((req_gen, res)));
                 });
             });
         });
@@ -4816,7 +5081,7 @@ fn main() -> Result<(), slint::PlatformError> {
             rt.spawn(async move {
                 let res = fetch_album_page(&client, &aid, &t, &a).await;
                 let _ = slint::invoke_from_event_loop(move || {
-                    ALBUM_RESULTS.with(|ar| *ar.borrow_mut() = Some((req_gen, res)));
+                    ALBUM_RESULTS.with(|ar| ar.borrow_mut().push((req_gen, res)));
                 });
             });
         });
@@ -5207,15 +5472,17 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_w = ui.as_weak();
         let tt = Rc::clone(&toast_timer);
         ui.on_auth_retry(move || {
-            let tok = {
-                let s = st.borrow();
-                if !s.yandex_token.is_empty() {
-                    s.yandex_token.clone()
-                } else if let Some(w) = ui_w.upgrade() {
-                    sanitize_token(w.get_auth_token_input().as_str())
-                } else {
-                    String::new()
-                }
+            let input_tok = ui_w
+                .upgrade()
+                .map(|w| sanitize_token(w.get_auth_token_input().as_str()))
+                .unwrap_or_default();
+            let saved_tok = st.borrow().yandex_token.clone();
+            let (tok, save_on_ok) = if !input_tok.is_empty() && input_tok != saved_tok {
+                (input_tok, true)
+            } else if !saved_tok.is_empty() {
+                (saved_tok, false)
+            } else {
+                (input_tok, true)
             };
             if tok.is_empty() {
                 if let Some(w) = ui_w.upgrade() {
@@ -5228,7 +5495,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 w.set_auth_checking(true);
                 w.set_auth_error("".into());
             }
-            trigger_auth_verify(&st, &ui_w, &tt, tok, false);
+            trigger_auth_verify(&st, &ui_w, &tt, tok, save_on_ok);
         });
     }
     {
@@ -5237,9 +5504,13 @@ fn main() -> Result<(), slint::PlatformError> {
         let tt = Rc::clone(&toast_timer);
         ui.on_auth_continue_offline(move || {
             if let Some(w) = ui_w.upgrade() {
+                {
+                    let mut s = st.borrow_mut();
+                    s.auth_gen.fetch_add(1, Ordering::SeqCst);
+                    s.navigate_to(9);
+                }
                 w.set_auth_gate_open(false);
                 w.set_auth_checking(false);
-                w.set_active_page(9);
                 st.borrow().refresh_ui(&w);
                 show_toast(&w, &tt, "Офлайн-режим: доступны локальные песни", false);
             }
@@ -5306,7 +5577,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             let payload = serde_json::json!({
                 "app": "FckYandex",
-                "version": "2.3.5",
+                "version": "2.4.7",
                 "count": snapshot.len(),
                 "tracks": snapshot,
             });
@@ -5443,9 +5714,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 save_setting("yandex_token", "");
                 {
                     let mut s = st.borrow_mut();
+                    s.auth_gen.fetch_add(1, Ordering::SeqCst);
+                    if let Some(sb) = s.active_stream_buf.take() {
+                        sb.cancel();
+                    }
                     s.yandex_token.clear();
                     s.sources.set_token(None);
-                    s.audio.send(AudioCmd::Pause);
+                    s.audio.send(AudioCmd::Stop);
                     s.is_playing = false;
                 }
                 if let Some(w) = ui_w.upgrade() {
@@ -5458,9 +5733,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 return;
             }
-            let (sources, rt) = {
+            let (sources, rt, req_gen) = {
                 let s = st.borrow();
-                (s.sources.clone(), Arc::clone(&s.rt))
+                let req_gen = s.auth_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                (s.sources.clone(), Arc::clone(&s.rt), req_gen)
             };
             if let Some(w) = ui_w.upgrade() {
                 show_toast(&w, &tt, "Проверяем токен…", false);
@@ -5471,6 +5747,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let _ = slint::invoke_from_event_loop(move || {
                     AUTH_RESULTS.with(|r| {
                         r.borrow_mut().push(AuthResultMsg {
+                            req_gen,
                             token: tok_bg,
                             origin: AuthResultOrigin::Settings,
                             res,
@@ -5564,9 +5841,14 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_set_cache_limit_gb(move |gb| {
             let clamped = (gb as u32).clamp(1, 10);
             save_setting("cache_limit_gb", &clamped.to_string());
-            let s = st.borrow_mut();
+            let mut s = st.borrow_mut();
             s.cache.set_limit_gb(clamped);
-            s.cache.evict_lru_to_fit(&s.db, 0);
+            let evicted = s.cache.evict_lru_to_fit(&s.db, 0, None);
+            for ek in evicted {
+                if let Some(et) = s.tracks.get_mut(&ek) {
+                    et.cached = false;
+                }
+            }
             drop(s);
             if let Some(w) = ui_w.upgrade() {
                 st.borrow().refresh_ui(&w);
@@ -5737,11 +6019,13 @@ fn main() -> Result<(), slint::PlatformError> {
             let cur = w.get_recording_hotkey_slot();
             if cur == slot {
                 rec.borrow_mut().cancel();
+                hk.set_paused(false);
                 rt_timer.stop();
                 w.set_recording_hotkey_slot(SharedString::from(""));
                 w.set_recording_hotkey_label(SharedString::from(""));
                 return;
             }
+            hk.set_paused(true);
             rec.borrow_mut().begin();
             w.set_recording_hotkey_slot(slot);
             w.set_recording_hotkey_label(SharedString::from(""));
@@ -5758,6 +6042,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let slot_s = win.get_recording_hotkey_slot().to_string();
                 if slot_s.is_empty() {
                     rec_t.borrow_mut().cancel();
+                    hk_t.set_paused(false);
                     win.set_recording_hotkey_label(SharedString::from(""));
                     timer_t.stop();
                     return;
@@ -5769,6 +6054,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         win.set_recording_hotkey_label(SharedString::from(lbl.as_str()));
                     }
                     HotkeyRecordEvent::Canceled => {
+                        hk_t.set_paused(false);
                         win.set_recording_hotkey_slot(SharedString::from(""));
                         win.set_recording_hotkey_label(SharedString::from(""));
                         timer_t.stop();
@@ -5781,6 +6067,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         };
                         save_hotkey(&slot_s, None);
                         hk_t.set(act, None);
+                        hk_t.set_paused(false);
                         match act {
                             HotkeyAction::Mute => win.set_mute_hotkey_label(SharedString::from("Не задано")),
                             HotkeyAction::Prev => win.set_prev_hotkey_label(SharedString::from("Не задано")),
@@ -5798,6 +6085,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             _ => (HotkeyAction::Mute, "Выключение звука"),
                         };
                         let ok = hk_t.set(act, Some(spec.clone()));
+                        hk_t.set_paused(false);
                         win.set_recording_hotkey_slot(SharedString::from(""));
                         win.set_recording_hotkey_label(SharedString::from(""));
                         timer_t.stop();
@@ -5979,6 +6267,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             }
             st.borrow().audio.send(AudioCmd::Stop);
+            let _ = slint::quit_event_loop();
             slint::CloseRequestResponse::HideWindow
         });
     }
@@ -6002,11 +6291,18 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(win) = uw2.upgrade() {
                     match action {
                         OsMediaAction::Toggle => win.invoke_play_pause(),
-                        OsMediaAction::Play if !win.get_is_playing() => win.invoke_play_pause(),
-                        OsMediaAction::Pause if win.get_is_playing() => win.invoke_play_pause(),
+                        OsMediaAction::Play => {
+                            if !win.get_is_playing() {
+                                win.invoke_play_pause();
+                            }
+                        }
+                        OsMediaAction::Pause => {
+                            if win.get_is_playing() {
+                                win.invoke_play_pause();
+                            }
+                        }
                         OsMediaAction::Next => win.invoke_next_track(),
                         OsMediaAction::Prev => win.invoke_prev_track(),
-                        _ => {}
                     }
                 }
             });
@@ -6072,15 +6368,17 @@ fn trigger_auth_verify(
     token: String,
     save_on_ok: bool,
 ) {
-    let (sources, rt) = {
+    let (sources, rt, req_gen) = {
         let s = st.borrow();
-        (s.sources.clone(), Arc::clone(&s.rt))
+        let req_gen = s.auth_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        (s.sources.clone(), Arc::clone(&s.rt), req_gen)
     };
     rt.spawn(async move {
         let res = sources.verify_yandex_token(&token).await;
         let _ = slint::invoke_from_event_loop(move || {
             AUTH_RESULTS.with(|r| {
                 r.borrow_mut().push(AuthResultMsg {
+                    req_gen,
                     token,
                     origin: AuthResultOrigin::Gate { save_on_ok },
                     res,

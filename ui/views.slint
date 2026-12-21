@@ -414,16 +414,20 @@ component SavedCompactRow inherits Rectangle {
             }
         }
 
-        VerticalLayout {
-            alignment: center;
-            spacing: 2px;
+        Rectangle {
             horizontal-stretch: 1;
+            min-width: 0px;
+            clip: true;
+            background: transparent;
 
-            HorizontalLayout {
-                spacing: 6px;
-                alignment: start;
+            VerticalLayout {
+                width: 100%;
+                height: 100%;
+                alignment: center;
+                spacing: 2px;
 
                 Text {
+                    width: 100%;
                     text: root.track.title;
                     color: sr-title-ta.has-hover ? Theme.accent-hover : (root.is-current ? #ffffff : Theme.text-primary);
                     font-family: Theme.font-sans;
@@ -437,17 +441,17 @@ component SavedCompactRow inherits Rectangle {
                         clicked => { root.open-album(); }
                     }
                 }
-            }
 
-            ArtistLinks {
-                width: 100%;
-                artists: root.track.artists;
-                fallback-artist: root.track.artist;
-                font-size: Theme.text-caption;
-                base-color: Theme.text-muted;
-                hover-color: Theme.text-primary;
-                link-enabled: true;
-                artist-clicked(name, id) => { root.open-artist-chip(name, id); }
+                ArtistLinks {
+                    width: 100%;
+                    artists: root.track.artists;
+                    fallback-artist: root.track.artist;
+                    font-size: Theme.text-caption;
+                    base-color: Theme.text-muted;
+                    hover-color: Theme.text-primary;
+                    link-enabled: true;
+                    artist-clicked(name, id) => { root.open-artist-chip(name, id); }
+                }
             }
         }
 
@@ -498,7 +502,7 @@ component SavedCompactRow inherits Rectangle {
         }
 
         Text {
-            width: 36px;
+            min-width: 38px;
             text: root.track.duration;
             color: Theme.text-secondary;
             font-family: Theme.font-sans;
@@ -621,7 +625,7 @@ export component SavedView inherits Rectangle {
                     spacing: 32px;
 
                     VerticalLayout {
-                        horizontal-stretch: 1;
+                        width: max(260px, (root.width - 56px - 32px) / 2);
                         spacing: 6px;
                         alignment: start;
                         for tr in chunk.left : SavedCompactRow {
@@ -638,7 +642,7 @@ export component SavedView inherits Rectangle {
                     }
 
                     VerticalLayout {
-                        horizontal-stretch: 1;
+                        width: max(260px, (root.width - 56px - 32px) / 2);
                         spacing: 6px;
                         alignment: start;
                         for tr in chunk.right : SavedCompactRow {
@@ -1039,6 +1043,16 @@ export component HistoryView inherits Rectangle {
                     artist-chip-clicked(name, id) => { root.open-artist(name, id); }
                     more-clicked(t, px, py) => { root.more-track(t, px, py); }
                 }
+
+                if root.has-more : HorizontalLayout {
+                    alignment: center;
+                    padding-top: 8px;
+                    FilterChip {
+                        label: "Показать ещё";
+                        icon: Icons.chevron-down;
+                        clicked => { root.load-more(); }
+                    }
+                }
             }
 
             if root.active-tab == 1 : VerticalLayout {
@@ -1075,13 +1089,17 @@ export component HistoryView inherits Rectangle {
                             font-size: Theme.text-caption;
                         }
 
-                        if root.search-queries.length > 0 : HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-                            for q in root.search-queries : FilterChip {
-                                label: q;
-                                icon: Icons.search;
-                                clicked => { root.run-search-query(q); }
+                        if root.search-queries.length > 0 : ScrollView {
+                            height: 40px;
+                            width: 100%;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                for q in root.search-queries : FilterChip {
+                                    label: q;
+                                    icon: Icons.search;
+                                    clicked => { root.run-search-query(q); }
+                                }
                             }
                         }
                     }
@@ -1123,15 +1141,6 @@ export component HistoryView inherits Rectangle {
                         title-clicked => { root.open-album(tr.album-id, tr.album != "" ? tr.album : tr.title, tr.artist); }
                         artist-chip-clicked(name, id) => { root.open-artist(name, id); }
                         more-clicked(t, px, py) => { root.more-track(t, px, py); }
-                    }
-                    if root.has-more : HorizontalLayout {
-                        alignment: center;
-                        padding-top: 8px;
-                        FilterChip {
-                            label: "Показать ещё";
-                            icon: Icons.chevron-down;
-                            clicked => { root.load-more(); }
-                        }
                     }
                 }
             }
@@ -1570,22 +1579,22 @@ export component SettingsView inherits Rectangle {
                             horizontal-stretch: 1;
                             spacing: 2px;
                             Text {
-                                text: "Выключить кэш";
+                                text: "Кэширование аудио";
                                 color: Theme.text-primary;
                                 font-size: Theme.text-body;
                                 font-weight: 500;
                             }
                             Text {
-                                text: "(экономит место на диске — треки будут стримиться заново без сохранения офлайн)";
+                                text: "Сохраняет треки на диск для быстрого повторного запуска; при выключении треки стримятся заново";
                                 color: Theme.text-secondary;
                                 font-size: Theme.text-caption;
                                 wrap: word-wrap;
                             }
                         }
                         TogglePill {
-                            label: !root.cache-enabled ? "Выкл" : "Вкл";
-                            checked: !root.cache-enabled;
-                            toggled(off) => { root.toggle-cache-enabled(!off); }
+                            label: root.cache-enabled ? "Вкл" : "Выкл";
+                            checked: root.cache-enabled;
+                            toggled(on) => { root.toggle-cache-enabled(on); }
                         }
                     }
                 }
@@ -1645,6 +1654,12 @@ export component SettingsView inherits Rectangle {
                                         font-family: Theme.font-sans;
                                         font-size: Theme.text-caption;
                                         vertical-alignment: center;
+                                        changed has-focus => {
+                                            root.settings-token-focused = self.has-focus;
+                                            if (self.has-focus) {
+                                                root.settings-playlist-focused = false;
+                                            }
+                                        }
                                         accepted => { root.save-yandex-token(self.text); }
                                         edited => { root.settings-token-focused = true; root.settings-playlist-focused = false; }
                                     }
@@ -1744,6 +1759,12 @@ export component SettingsView inherits Rectangle {
                                         font-family: Theme.font-sans;
                                         font-size: Theme.text-caption;
                                         vertical-alignment: center;
+                                        changed has-focus => {
+                                            root.settings-playlist-focused = self.has-focus;
+                                            if (self.has-focus) {
+                                                root.settings-token-focused = false;
+                                            }
+                                        }
                                         edited => { root.settings-playlist-focused = true; root.settings-token-focused = false; }
                                         accepted => {
                                             if (!root.playlist-import-busy && self.text != "") {
@@ -2318,6 +2339,7 @@ export component AlbumView inherits Rectangle {
     in property <string> album-title: "";
     in property <string> album-artist: "";
     in property <string> album-artist-id: "";
+    in property <[ArtistChip]> album-artists;
     in property <string> release-type: "";
     in property <int> release-year: 0;
     in property <int> track-count: 0;
@@ -2395,16 +2417,16 @@ export component AlbumView inherits Rectangle {
                         font-weight: 700;
                         overflow: elide;
                     }
-                    Text {
-                        text: root.album-artist;
-                        color: aa-ta.has-hover ? Theme.accent-hover : Theme.text-primary;
+                    ArtistLinks {
+                        width: 100%;
+                        artists: root.album-artists;
+                        fallback-artist: root.album-artist;
                         font-size: 16px;
                         font-weight: 600;
-                        overflow: elide;
-                        aa-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.open-artist(root.album-artist, root.album-artist-id); }
-                        }
+                        base-color: Theme.text-primary;
+                        hover-color: Theme.accent-hover;
+                        link-enabled: true;
+                        artist-clicked(name, id) => { root.open-artist(name, id); }
                     }
                     Text {
                         text: (root.release-year > 0 ? root.release-year + " · " : "")
@@ -2514,6 +2536,7 @@ export component AlbumView inherits Rectangle {
 
 export component LocalSongsView inherits Rectangle {
     in property <[TrackItem]> tracks;
+    in property <int> total-count: 0;
     in property <string> current-track-key: "";
     in property <bool> has-more: false;
     callback play-track(string);
@@ -2573,7 +2596,7 @@ export component LocalSongsView inherits Rectangle {
                             font-weight: 700;
                         }
                         Text {
-                            text: root.tracks.length + " трек(ов) из папки «Музыка»";
+                            text: (root.total-count > 0 ? root.total-count : root.tracks.length) + " трек(ов) из папки «Музыка»";
                             color: Theme.text-secondary;
                             font-size: Theme.text-card;
                         }

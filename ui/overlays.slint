@@ -468,6 +468,7 @@ export component FullscreenOverlay inherits Rectangle {
     in property <bool> shown: false;
 
     callback close();
+    callback ensure-lyrics();
     callback open-album();
     callback open-artist();
     callback open-artist-chip(string, string);
@@ -512,6 +513,7 @@ export component FullscreenOverlay inherits Rectangle {
         icon-size: 18px;
         tooltip: "Свернуть (Esc)";
         tooltip-above: false;
+        tooltip-align-right: true;
         clicked => { root.close(); }
     }
 
@@ -641,7 +643,10 @@ export component FullscreenOverlay inherits Rectangle {
                 circular: true; subtle-surface: true;
                 icon: Icons.mic; icon-size: 16px;
                 tooltip: "Караоке";
-                clicked => { root.mode = 2; }
+                clicked => {
+                    root.ensure-lyrics();
+                    root.mode = 2;
+                }
             }
             IconButton {
                 y: (parent.height - self.height) / 2;
@@ -737,7 +742,10 @@ export component FullscreenOverlay inherits Rectangle {
                 circular: true; subtle-surface: true;
                 icon: Icons.lyrics; icon-size: 16px;
                 tooltip: "Текст песни";
-                clicked => { root.mode = 1; }
+                clicked => {
+                    root.ensure-lyrics();
+                    root.mode = 1;
+                }
             }
         }
     }
@@ -830,6 +838,7 @@ export component FullscreenOverlay inherits Rectangle {
                     font-size: 28px;
                     font-weight: 700;
                     horizontal-alignment: center;
+                    overflow: elide;
                 }
                 ArtistLinks {
                     width: 100%;
@@ -1161,12 +1170,14 @@ export component FullscreenOverlay inherits Rectangle {
                     base-txt := Text {
                         x: 10px;
                         y: 0px;
+                        width: min(self.preferred-width, parent.width - 20px);
                         height: 100%;
                         text: line.text;
                         font-family: Theme.font-sans;
                         font-size: line.state == 0 ? 27px : (line.state == -1 || line.state == 1 ? 23px : 21px);
                         font-weight: 700;
                         vertical-alignment: center;
+                        overflow: elide;
                         color: line.state < 0
                             ? #ffffff96
                             : (line.state == 0 ? #ffffff42 : (line.state == 1 ? #ffffff48 : #ffffff2c));
@@ -1186,12 +1197,13 @@ export component FullscreenOverlay inherits Rectangle {
                             x: 0px;
                             y: 0px;
                             height: 100%;
-                            width: base-txt.preferred-width;
+                            width: min(line-row.width - 20px, base-txt.preferred-width);
                             text: line.text;
                             font-family: Theme.font-sans;
                             font-size: 27px;
                             font-weight: 700;
                             vertical-alignment: center;
+                            overflow: elide;
                             color: #ffffff;
                         }
                     }
@@ -1199,11 +1211,7 @@ export component FullscreenOverlay inherits Rectangle {
                     line-ta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => {
-                            if (line.state == 0) {
-                                root.close();
-                            } else {
-                                root.seek-secs(line.time-secs);
-                            }
+                            root.seek-secs(line.time-secs);
                         }
                     }
                 }
@@ -1307,6 +1315,7 @@ export component TrackContextMenu inherits Rectangle {
     TouchArea {
         width: 100%;
         height: 100%;
+        enabled: root.shown;
         clicked => { root.close(); }
     }
 
@@ -1334,7 +1343,7 @@ export component TrackContextMenu inherits Rectangle {
         animate y { duration: root.shown ? Theme.dur-menu : Theme.dur-press; easing: ease-out; }
         animate opacity { duration: root.shown ? Theme.dur-menu : Theme.dur-press; easing: ease-out; }
 
-        TouchArea { width: 100%; height: 100%; }
+        TouchArea { width: 100%; height: 100%; enabled: root.shown; }
 
         menu-layout := VerticalLayout {
             padding: 6px;
@@ -1592,12 +1601,13 @@ export component TrackInfoModal inherits Rectangle {
 
     TouchArea {
         width: 100%; height: 100%;
+        enabled: root.shown;
         clicked => { root.close(); }
     }
 
     card := Rectangle {
         width: min(480px, root.width - 48px);
-        height: card-layout.preferred-height;
+        height: min(card-layout.preferred-height, root.height - 64px);
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2 + (root.shown ? 0px : 10px);
         border-radius: 20px;
@@ -1608,7 +1618,7 @@ export component TrackInfoModal inherits Rectangle {
 
         animate y { duration: root.shown ? Theme.dur-panel : Theme.dur-hover; easing: ease-out; }
 
-        TouchArea { width: 100%; height: 100%; }
+        TouchArea { width: 100%; height: 100%; enabled: root.shown; }
 
         card-layout := VerticalLayout {
             padding: 22px;
@@ -1669,6 +1679,8 @@ export component TrackInfoModal inherits Rectangle {
                         alignment: start;
 
                         Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
                             text: root.track.title;
                             color: #ffffff;
                             font-size: 20px;
@@ -1827,7 +1839,7 @@ export component AuthGate inherits Rectangle {
     in property <bool> checking: false;
     in property <string> error-text: "";
     in property <bool> allow-offline: false;
-    in property <string> version-label: "v2.3.5";
+    in property <string> version-label: "v2.4.7";
 
     callback submit(string);
     callback retry();

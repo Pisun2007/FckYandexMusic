@@ -118,10 +118,10 @@ impl StreamBuffer {
         self.cv.notify_all();
     }
 
-    pub fn take_bytes_if_complete(&self) -> Option<Vec<u8>> {
+    pub fn take_bytes_if_complete(&self) -> Option<Arc<Vec<u8>>> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.done && g.error.is_none() && !g.cancelled && !g.data.is_empty() {
-            Some(g.data.clone())
+            Some(Arc::new(g.data.clone()))
         } else {
             None
         }
@@ -536,20 +536,18 @@ fn reopen_wasapi_output(
     current_vol: f32,
     current_muted: bool,
 ) -> Result<(cpal::Stream, Arc<SharedOutput>), String> {
-    let probe_shared = Arc::new(SharedOutput {
-        ring: Mutex::new(VecDeque::with_capacity(48000 * 2)),
-        volume_bits: AtomicU32::new(current_vol.to_bits()),
-        muted: AtomicBool::new(current_muted),
-        paused: AtomicBool::new(true),
-        device_broken: AtomicBool::new(false),
-        played_frames: AtomicU64::new(0),
-        callback_ticks: AtomicU64::new(0),
-        out_rate: 48000,
-        out_channels: 2,
-    });
-    let (stream, cfg) = open_wasapi_stream(&probe_shared)?;
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "Не найдено аудиоустройство вывода".to_string())?;
+    let supported = device
+        .default_output_config()
+        .map_err(|e| format!("Ошибка конфигурации аудио: {}", e))?;
+    let cfg: StreamConfig = supported.config();
     let fixed = Arc::new(SharedOutput {
-        ring: Mutex::new(VecDeque::with_capacity(cfg.sample_rate.0 as usize * cfg.channels as usize)),
+        ring: Mutex::new(VecDeque::with_capacity(
+            (cfg.sample_rate.0 as usize) * (cfg.channels as usize).max(1),
+        )),
         volume_bits: AtomicU32::new(current_vol.to_bits()),
         muted: AtomicBool::new(current_muted),
         paused: AtomicBool::new(true),
@@ -557,9 +555,8 @@ fn reopen_wasapi_output(
         played_frames: AtomicU64::new(0),
         callback_ticks: AtomicU64::new(0),
         out_rate: cfg.sample_rate.0,
-        out_channels: cfg.channels as usize,
+        out_channels: (cfg.channels as usize).max(1),
     });
-    drop(stream);
     let (st2, _) = open_wasapi_stream(&fixed)?;
     Ok((st2, fixed))
 }
@@ -922,15 +919,16 @@ fn run_audio_thread(
                     }
                 };
 
+                let start_paused = sh.paused.load(Ordering::Relaxed);
                 has_track_flag.store(true, Ordering::Relaxed);
-                playing_flag.store(true, Ordering::Relaxed);
+                playing_flag.store(!start_paused, Ordering::Relaxed);
                 let _ = event_tx.send(AudioEvent::StateChanged {
                     track_key: track_key.clone(),
-                    playing: true,
+                    playing: !start_paused,
                     buffering: false,
                 });
 
-                let max_ring = (sh.out_rate as usize) * sh.out_channels / 2;
+                let mut max_ring = (sh.out_rate as usize) * sh.out_channels / 2;
                 let mut base_seek_ms = 0u64;
                 let mut peak_buckets = Vec::<f32>::with_capacity(256);
                 let mut ended_naturally = false;
@@ -1053,6 +1051,7 @@ fn run_audio_thread(
                                         last_cb_ticks = new_sh.callback_ticks.load(Ordering::Relaxed);
                                         stall_since = None;
                                         sh = new_sh;
+                                        max_ring = (sh.out_rate as usize) * sh.out_channels / 2;
                                         output_holder = Some(new_out);
                                         continue;
                                     }
@@ -1098,6 +1097,19 @@ fn run_audio_thread(
                         Err(SymphoniaError::IoError(e)) if e.kind() == io::ErrorKind::Interrupted => {
                             break 'decode;
                         }
+                        Err(SymphoniaError::IoError(e)) if e.kind() == io::ErrorKind::TimedOut => {
+                            if let Some(sb) = active_stream_buf.take() {
+                                sb.cancel();
+                            }
+                            sh.ring.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                            sh.paused.store(true, Ordering::Relaxed);
+                            playing_flag.store(false, Ordering::Relaxed);
+                            let _ = event_tx.send(AudioEvent::Error {
+                                track_key: track_key.clone(),
+                                message: "Таймаут загрузки аудиопотока".into(),
+                            });
+                            break 'decode;
+                        }
                         Err(_) => {
                             ended_naturally = true;
                             break 'decode;
@@ -1136,16 +1148,24 @@ fn run_audio_thread(
                                 peak_buckets.push(rms.min(1.0));
                             }
 
+                            let pkt_channels = spec.channels.count().max(1);
+                            let pkt_rate = if spec.rate > 0 { spec.rate } else { src_rate };
+                            let _ = src_channels;
                             let out_ch = sh.out_channels.max(1);
-                            let ratio = (src_rate as f64) / (sh.out_rate.max(1) as f64);
+                            let ratio = (pkt_rate as f64) / (sh.out_rate.max(1) as f64);
                             let out_frames = ((frame_count as f64) / ratio).ceil().max(1.0) as usize;
                             let mut ring = sh.ring.lock().unwrap_or_else(|e| e.into_inner());
                             for of in 0..out_frames {
                                 let sf = ((of as f64) * ratio) as usize;
                                 let sf_idx = sf.min(frame_count - 1);
+                                let base = sf_idx * pkt_channels;
                                 for ch in 0..out_ch {
-                                    let src_ch = if src_channels == 1 { 0 } else { ch.min(src_channels - 1) };
-                                    ring.push_back(samples[sf_idx * src_channels + src_ch]);
+                                    let src_ch = if pkt_channels == 1 { 0 } else { ch.min(pkt_channels - 1) };
+                                    if let Some(&sample) = samples.get(base + src_ch) {
+                                        ring.push_back(sample);
+                                    } else {
+                                        ring.push_back(0.0);
+                                    }
                                 }
                             }
                         }
@@ -1166,7 +1186,19 @@ fn run_audio_thread(
                             }
                             continue;
                         }
-                        Err(_) => break 'decode,
+                        Err(e) => {
+                            if let Some(sb) = active_stream_buf.take() {
+                                sb.cancel();
+                            }
+                            sh.ring.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                            sh.paused.store(true, Ordering::Relaxed);
+                            playing_flag.store(false, Ordering::Relaxed);
+                            let _ = event_tx.send(AudioEvent::Error {
+                                track_key: track_key.clone(),
+                                message: format!("Ошибка декодирования: {}", e),
+                            });
+                            break 'decode;
+                        }
                     }
                 }
 
@@ -1203,8 +1235,28 @@ fn run_audio_thread(
                             sh.device_broken.store(true, Ordering::Relaxed);
                             break;
                         }
-                        if let Ok(c) = cmd_rx.try_recv() {
-                            pending_cmd = Some(c);
+                        let mut break_drain = false;
+                        while let Ok(c) = cmd_rx.try_recv() {
+                            match c {
+                                AudioCmd::SetVolume(v) => { current_vol = v; sh.set_volume(v); }
+                                AudioCmd::SetMuted(m) => { current_muted = m; sh.muted.store(m, Ordering::Relaxed); }
+                                AudioCmd::SetNormalize(_) => {}
+                                AudioCmd::Pause => {
+                                    playing_flag.store(false, Ordering::Relaxed);
+                                    sh.paused.store(true, Ordering::Relaxed);
+                                }
+                                AudioCmd::Resume => {
+                                    playing_flag.store(true, Ordering::Relaxed);
+                                    sh.paused.store(false, Ordering::Relaxed);
+                                }
+                                AudioCmd::Stop | AudioCmd::Play(_) | AudioCmd::SeekMs(_) => {
+                                    pending_cmd = Some(c);
+                                    break_drain = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if break_drain {
                             break;
                         }
                         let played_ms = (sh.played_frames.load(Ordering::Relaxed) * 1000) / (sh.out_rate.max(1) as u64);
@@ -1223,8 +1275,16 @@ fn run_audio_thread(
     }
 }
 
-pub fn compute_bytes_rms_waveform(bytes: Vec<u8>, ext: &str) -> Option<(Vec<f32>, i32)> {
-    let cursor = io::Cursor::new(bytes);
+struct ArcBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for ArcBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+pub fn compute_bytes_rms_waveform(bytes: Arc<Vec<u8>>, ext: &str) -> Option<(Vec<f32>, i32)> {
+    let cursor = io::Cursor::new(ArcBytes(bytes));
     let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
     let mut hint = Hint::new();
     if !ext.is_empty() {

@@ -30,7 +30,7 @@ pub struct SourceClient {
 impl SourceClient {
     pub fn new(token: Option<String>) -> Self {
         let http = Client::builder()
-            .user_agent("FckYandex/2.3.5 (Windows desktop player)")
+            .user_agent("FckYandex/2.4.7 (Windows desktop player)")
             .pool_max_idle_per_host(6)
             .pool_idle_timeout(Duration::from_secs(60))
             .timeout(Duration::from_secs(15))
@@ -38,7 +38,7 @@ impl SourceClient {
             .build()
             .expect("reqwest client init");
         let media = Client::builder()
-            .user_agent("FckYandex/2.3.5 (Windows desktop player)")
+            .user_agent("FckYandex/2.4.7 (Windows desktop player)")
             .pool_max_idle_per_host(4)
             .pool_idle_timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(10))
@@ -69,6 +69,18 @@ impl SourceClient {
 
     pub fn set_token(&self, token: Option<String>) {
         self.yandex.set_token(token);
+        self.clear_rotor_state();
+    }
+
+    pub fn clear_rotor_state(&self) {
+        self.rotor_last_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.rotor_batch_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn has_token(&self) -> bool {
@@ -158,6 +170,7 @@ impl SourceClient {
     }
 
     pub fn dedup_tracks(candidates: Vec<Track>) -> Vec<Track> {
+        let mut order: Vec<String> = Vec::new();
         let mut best: HashMap<String, Track> = HashMap::new();
         for t in candidates {
             if t.title.trim().is_empty() {
@@ -166,14 +179,16 @@ impl SourceClient {
             let pk = canonical_pair_key(&t.title, &t.artist);
             match best.get(&pk) {
                 Some(cur) if dedup_rank(cur) >= dedup_rank(&t) => {}
-                _ => {
+                Some(_) => {
+                    best.insert(pk, t);
+                }
+                None => {
+                    order.push(pk.clone());
                     best.insert(pk, t);
                 }
             }
         }
-        let mut out: Vec<Track> = best.into_values().collect();
-        out.sort_by(|a, b| dedup_rank(b).cmp(&dedup_rank(a)));
-        out
+        order.into_iter().filter_map(|pk| best.remove(&pk)).collect()
     }
 
     pub async fn search(&self, query: &str, local_matches: Vec<Track>) -> Result<Vec<Track>, String> {
@@ -181,18 +196,28 @@ impl SourceClient {
         if q.is_empty() {
             return Ok(local_matches);
         }
-        let mut results = local_matches;
+        let mut results: Vec<Track> = Vec::new();
         match self.yandex.search_tracks(q).await {
             Ok(mut items) => {
                 results.append(&mut items);
+                results.extend(local_matches);
             }
             Err(e) => {
-                if results.is_empty() {
+                if local_matches.is_empty() {
                     return Err(e);
                 }
+                results = local_matches;
             }
         }
         Ok(Self::dedup_tracks(results))
+    }
+
+    pub fn category_station(category_id: &str) -> &'static str {
+        match category_id {
+            "pop" => "genre:pop",
+            "gaming" => "genre:phonkgenre",
+            _ => "user:onyourwave",
+        }
     }
 
     pub async fn send_rotor_feedback(
@@ -205,14 +230,7 @@ impl SourceClient {
         if !self.has_token() {
             return;
         }
-        let station = match category_id {
-            "world-top" | "pop" => "genre:pop",
-            "happy" => "mood:happy",
-            "calm" => "mood:calm",
-            "gaming" => "genre:phonkgenre",
-            "energetic" => "mood:energetic",
-            _ => "user:onyourwave",
-        };
+        let station = Self::category_station(category_id);
         let bid = self
             .rotor_batch_ids
             .lock()
@@ -239,40 +257,55 @@ impl SourceClient {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(station.to_string(), bid.clone());
         }
+        let mut last_cursor = existing;
+        for _ in 0..2 {
+            let Some(last_id) = batch
+                .tracks
+                .last()
+                .map(|t| t.source_id.clone())
+                .filter(|id| !id.is_empty())
+            else {
+                break;
+            };
+            let changed = last_cursor.as_deref() != Some(last_id.as_str());
+            self.rotor_last_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(station.to_string(), last_id.clone());
+            last_cursor = Some(last_id.clone());
+            let fresh_count = batch
+                .tracks
+                .iter()
+                .filter(|t| !exclude_keys.contains(&t.key))
+                .count();
+            if fresh_count >= 8 || !changed {
+                break;
+            }
+            if let Ok(next_batch) = self.yandex.rotor_tracks(station, Some(&last_id)).await {
+                if let Some(ref bid2) = next_batch.batch_id {
+                    self.rotor_batch_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(station.to_string(), bid2.clone());
+                }
+                if next_batch.tracks.is_empty() {
+                    break;
+                }
+                batch.tracks.extend(next_batch.tracks);
+            } else {
+                break;
+            }
+        }
         if let Some(last_id) = batch
             .tracks
             .last()
             .map(|t| t.source_id.clone())
             .filter(|id| !id.is_empty())
         {
-            let changed = existing.as_deref() != Some(last_id.as_str());
             self.rotor_last_ids
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(station.to_string(), last_id.clone());
-            let has_fresh = batch.tracks.iter().any(|t| !exclude_keys.contains(&t.key));
-            if !has_fresh && changed {
-                if let Ok(second) = self.yandex.rotor_tracks(station, Some(&last_id)).await {
-                    if let Some(ref bid2) = second.batch_id {
-                        self.rotor_batch_ids
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(station.to_string(), bid2.clone());
-                    }
-                    if let Some(last_id2) = second
-                        .tracks
-                        .last()
-                        .map(|t| t.source_id.clone())
-                        .filter(|id| !id.is_empty())
-                    {
-                        self.rotor_last_ids
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(station.to_string(), last_id2);
-                    }
-                    batch.tracks.extend(second.tracks);
-                }
-            }
+                .insert(station.to_string(), last_id);
         }
         Ok(batch.tracks)
     }
@@ -322,6 +355,45 @@ impl SourceClient {
         let mut errors: Vec<String> = Vec::new();
         let mut used: Vec<String> = Vec::new();
 
+        let mut apply_wave_settings = false;
+        let (mood_energy, diversity, language) = match category_id {
+            "ru-top" => {
+                apply_wave_settings = true;
+                ("all", "popular", "russian")
+            }
+            "world-top" => {
+                apply_wave_settings = true;
+                ("all", "popular", "not-russian")
+            }
+            "happy" => {
+                apply_wave_settings = true;
+                ("fun", "default", "any")
+            }
+            "calm" => {
+                apply_wave_settings = true;
+                ("calm", "default", "any")
+            }
+            "energetic" | "gaming" => {
+                apply_wave_settings = true;
+                ("active", "default", "any")
+            }
+            "weekly-new" => {
+                apply_wave_settings = true;
+                ("all", "discover", "any")
+            }
+            "for-me" => {
+                apply_wave_settings = true;
+                ("all", "default", "any")
+            }
+            _ => ("all", "default", "any"),
+        };
+        if apply_wave_settings {
+            let _ = self
+                .yandex
+                .rotor_settings2("user:onyourwave", mood_energy, diversity, language)
+                .await;
+        }
+
         match category_id {
             "ru-top" => {
                 if safe_page <= 1 {
@@ -330,12 +402,15 @@ impl SourceClient {
                         Err(e) => errors.push(e),
                     }
                 }
-                self.add_station(&mut collected, &mut errors, &mut used, "genre:rusrap", exclude_keys)
-                    .await;
-                self.add_station(&mut collected, &mut errors, &mut used, "genre:ruspop", exclude_keys)
-                    .await;
                 self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
                     .await;
+                let fresh_cnt = collected.iter().filter(|t| !exclude_keys.contains(&t.key)).count();
+                if fresh_cnt < 10 {
+                    self.add_station(&mut collected, &mut errors, &mut used, "genre:rusrap", exclude_keys)
+                        .await;
+                    self.add_station(&mut collected, &mut errors, &mut used, "genre:ruspop", exclude_keys)
+                        .await;
+                }
             }
             "world-top" => {
                 if safe_page <= 1 {
@@ -344,31 +419,36 @@ impl SourceClient {
                         Err(e) => errors.push(e),
                     }
                 }
-                self.add_station(&mut collected, &mut errors, &mut used, "genre:pop", exclude_keys)
+                self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
                     .await;
-                self.add_station(&mut collected, &mut errors, &mut used, "genre:rap", exclude_keys)
-                    .await;
+                let fresh_cnt = collected.iter().filter(|t| !exclude_keys.contains(&t.key)).count();
+                if fresh_cnt < 10 {
+                    self.add_station(&mut collected, &mut errors, &mut used, "genre:pop", exclude_keys)
+                        .await;
+                }
             }
             "happy" => {
-                self.add_station(&mut collected, &mut errors, &mut used, "mood:happy", exclude_keys)
+                self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
                     .await;
-                self.add_station(&mut collected, &mut errors, &mut used, "genre:dance", exclude_keys)
-                    .await;
+                let fresh_cnt = collected.iter().filter(|t| !exclude_keys.contains(&t.key)).count();
+                if fresh_cnt < 10 {
+                    self.add_station(&mut collected, &mut errors, &mut used, "mood:happy", exclude_keys)
+                        .await;
+                }
             }
             "calm" => {
-                self.add_station(&mut collected, &mut errors, &mut used, "mood:calm", exclude_keys)
+                self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
                     .await;
-                self.add_station(&mut collected, &mut errors, &mut used, "genre:ambientgenre", exclude_keys)
-                    .await;
-                self.add_station(&mut collected, &mut errors, &mut used, "genre:indie", exclude_keys)
-                    .await;
+                let fresh_cnt = collected.iter().filter(|t| !exclude_keys.contains(&t.key)).count();
+                if fresh_cnt < 10 {
+                    self.add_station(&mut collected, &mut errors, &mut used, "mood:calm", exclude_keys)
+                        .await;
+                }
             }
             "gaming" => {
                 self.add_station(&mut collected, &mut errors, &mut used, "genre:phonkgenre", exclude_keys)
                     .await;
-                self.add_station(&mut collected, &mut errors, &mut used, "mood:energetic", exclude_keys)
-                    .await;
-                self.add_station(&mut collected, &mut errors, &mut used, "genre:electronics", exclude_keys)
+                self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
                     .await;
             }
             "weekly-new" => {
@@ -397,47 +477,40 @@ impl SourceClient {
                     .await;
             }
             "energetic" => {
-                self.add_station(&mut collected, &mut errors, &mut used, "mood:energetic", exclude_keys)
+                self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
                     .await;
-                self.add_station(&mut collected, &mut errors, &mut used, "genre:dnb", exclude_keys)
-                    .await;
-                self.add_station(&mut collected, &mut errors, &mut used, "genre:electronics", exclude_keys)
-                    .await;
+                let fresh_cnt = collected.iter().filter(|t| !exclude_keys.contains(&t.key)).count();
+                if fresh_cnt < 10 {
+                    self.add_station(&mut collected, &mut errors, &mut used, "mood:energetic", exclude_keys)
+                        .await;
+                }
             }
             "for-me" | _ => {
                 self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
                     .await;
                 if !liked_artist_ids.is_empty() {
-                    let take_n = liked_artist_ids.len().min(2);
-                    for off in 0..take_n {
-                        let idx = (seed as usize + safe_page as usize + off) % liked_artist_ids.len();
-                        let (aid, _) = &liked_artist_ids[idx];
-                        let art_page = ((safe_page.saturating_sub(1)) % 3) as u32;
-                        if let Ok(val) = self.yandex.artist_tracks_raw(aid, art_page, 12).await {
-                            if let Some(arr) = val.get("tracks").and_then(|v| v.as_array()) {
-                                let items: Vec<Track> = arr.iter().filter_map(parse_track).collect();
-                                self.append_fetched(&mut collected, items);
-                            }
-                        }
-                    }
-                    let sim_idx = (seed as usize + safe_page as usize) % liked_artist_ids.len();
-                    let (sim_aid, _) = &liked_artist_ids[sim_idx];
-                    if let Ok(sim_val) = self.yandex.artist_similar_raw(sim_aid).await {
+                    let idx = (seed as usize + safe_page as usize) % liked_artist_ids.len();
+                    let (aid, _) = &liked_artist_ids[idx];
+                    let art_station = format!("artist:{}", aid);
+                    self.add_station(&mut collected, &mut errors, &mut used, &art_station, exclude_keys)
+                        .await;
+                    if let Ok(sim_val) = self.yandex.artist_similar_raw(aid).await {
                         if let Some(arr) = sim_val.get("similarArtists").and_then(|v| v.as_array()) {
-                            for sa in arr.iter().take(2) {
+                            if let Some(sa) = arr.get((safe_page as usize) % arr.len().max(1)) {
                                 if let Some(said) = sa.get("id").and_then(val_to_string) {
-                                    if let Ok(tv) = self.yandex.artist_tracks_raw(&said, 0, 8).await {
-                                        if let Some(tarr) = tv.get("tracks").and_then(|v| v.as_array()) {
-                                            let items: Vec<Track> = tarr.iter().filter_map(parse_track).collect();
-                                            self.append_fetched(&mut collected, items);
-                                        }
-                                    }
+                                    let sim_st = format!("artist:{}", said);
+                                    self.add_station(&mut collected, &mut errors, &mut used, &sim_st, exclude_keys)
+                                        .await;
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+        if safe_page <= 1 {
+            self.send_rotor_feedback(category_id, "radioStarted", None, None)
+                .await;
         }
 
         if let Some(station) = genre_to_station(genre) {
@@ -516,10 +589,17 @@ impl SourceClient {
         let bytes = resp.bytes().await.ok()?;
         let img = image::load_from_memory(&bytes).ok()?;
         let resized = img.resize_to_fill(512, 512, FilterType::Triangle);
-        if resized.save(&dest).is_ok() {
-            Some(dest)
-        } else {
+        let tmp = dest.with_extension(format!("jpg.{}.tmp", std::process::id()));
+        if resized.save_with_format(&tmp, image::ImageFormat::Jpeg).is_ok() {
             let _ = fs::remove_file(&dest);
+            if fs::rename(&tmp, &dest).is_ok() {
+                Some(dest)
+            } else {
+                let _ = fs::remove_file(&tmp);
+                None
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
             None
         }
     }

@@ -2,12 +2,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use crate::db::Database;
 
 pub const DEFAULT_CACHE_LIMIT_GB: u32 = 3;
 pub const MIN_CACHE_LIMIT_GB: u32 = 1;
 pub const MAX_CACHE_LIMIT_GB: u32 = 10;
+const MAX_COVERS_BYTES: u64 = 150 * 1024 * 1024;
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct DiskCache {
@@ -71,7 +74,8 @@ impl DiskCache {
             .and_then(|n| n.to_str())
             .unwrap_or("track.mp3")
             .to_string();
-        p.set_file_name(format!("{}.part", name));
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        p.set_file_name(format!("{}.{}.{}.part", name, std::process::id(), seq));
         p
     }
 
@@ -96,32 +100,87 @@ impl DiskCache {
         db_bytes.saturating_add(covers_bytes)
     }
 
-    pub fn evict_lru_to_fit(&self, db: &Database, incoming_bytes: u64) {
+    pub fn evict_lru_to_fit(
+        &self,
+        db: &Database,
+        incoming_bytes: u64,
+        keep_key: Option<&str>,
+    ) -> Vec<String> {
+        self.prune_covers_if_needed();
         let covers_bytes = dir_size(&self.covers_dir);
         let mut current = db.cache_total_bytes().saturating_add(covers_bytes);
         let target = self.limit_bytes().saturating_sub(incoming_bytes);
+        let mut evicted = Vec::new();
         if current <= target {
-            return;
+            return evicted;
         }
         for (key, path_str, size) in db.cache_entries_lru() {
             if current <= target {
                 break;
             }
+            if keep_key == Some(key.as_str()) {
+                continue;
+            }
             let _ = fs::remove_file(&path_str);
             db.remove_cache_entry(&key);
             current = current.saturating_sub(size);
+            evicted.push(key);
+        }
+        evicted
+    }
+
+    pub fn prune_covers_if_needed(&self) {
+        let Ok(rd) = fs::read_dir(&self.covers_dir) else { return };
+        let mut files: Vec<(PathBuf, u64, u64)> = Vec::new();
+        let mut total = 0u64;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    let sz = meta.len();
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    total = total.saturating_add(sz);
+                    files.push((p, sz, mtime));
+                }
+            }
+        }
+        if total <= MAX_COVERS_BYTES {
+            return;
+        }
+        files.sort_by_key(|(_, _, m)| *m);
+        let target = MAX_COVERS_BYTES * 3 / 4;
+        for (p, sz, _) in files {
+            if total <= target {
+                break;
+            }
+            if fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(sz);
+            }
         }
     }
 
-    pub fn commit_audio(&self, db: &Database, track_key: &str, final_path: &Path) {
+    pub fn commit_audio(&self, db: &Database, track_key: &str, final_path: &Path) -> Vec<String> {
         if !self.is_enabled() {
             let _ = fs::remove_file(final_path);
-            return;
+            return Vec::new();
+        }
+        if let Some(old_path) = db.get_cache_file(track_key) {
+            if Path::new(&old_path) != final_path {
+                let _ = fs::remove_file(&old_path);
+            }
         }
         if let Ok(meta) = fs::metadata(final_path) {
             let size = meta.len();
-            self.evict_lru_to_fit(db, size);
+            let evicted = self.evict_lru_to_fit(db, size, Some(track_key));
             db.upsert_cache_entry(track_key, &final_path.to_string_lossy(), size);
+            evicted
+        } else {
+            Vec::new()
         }
     }
 

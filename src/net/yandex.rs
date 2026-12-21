@@ -43,7 +43,7 @@ pub async fn verify_token(http: &Client, raw_token: &str) -> Result<AccountInfo,
             "Введите OAuth-токен Яндекс Музыки.".to_string(),
         ));
     }
-    if token.len() < 16 || token.chars().any(|c| c.is_whitespace()) {
+    if token.len() < 16 || !token.is_ascii() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(TokenCheckError::Unauthorized(
             "Неверный формат токена. Вставьте сам токен (y0_...) или полную ссылку с access_token=.".to_string(),
         ));
@@ -337,6 +337,24 @@ impl YandexClient {
         Ok(())
     }
 
+    pub async fn rotor_settings2(
+        &self,
+        station: &str,
+        mood_energy: &str,
+        diversity: &str,
+        language: &str,
+    ) -> Result<(), String> {
+        let payload = serde_json::json!({
+            "moodEnergy": mood_energy,
+            "diversity": diversity,
+            "language": language,
+            "type": "rotor",
+        });
+        let path = format!("/rotor/station/{}/settings2", station);
+        let _ = self.post_json(&path, &[], &payload).await?;
+        Ok(())
+    }
+
     pub async fn search_tracks(&self, text: &str) -> Result<Vec<Track>, String> {
         let val = self
             .get_json(
@@ -527,8 +545,11 @@ impl YandexClient {
         })?;
         let val = match pref {
             PlaylistRef::UserKind { owner, kind } => {
-                self.get_json(&format!("/users/{owner}/playlists/{kind}"), &[])
-                    .await?
+                self.get_json(
+                    &format!("/users/{owner}/playlists/{kind}"),
+                    &[("rich-tracks", "true".to_string())],
+                )
+                .await?
             }
             PlaylistRef::Uuid(uuid) => {
                 let first = self

@@ -15,6 +15,24 @@ pub struct MediaSession {
     controls: MediaControls,
 }
 
+fn encode_file_uri(raw: &str) -> String {
+    if !raw.starts_with("file:///") {
+        return raw.to_string();
+    }
+    let rest = &raw["file:///".len()..];
+    let mut out = String::from("file:///");
+    for b in rest.bytes() {
+        match b {
+            b' ' => out.push_str("%20"),
+            b'#' => out.push_str("%23"),
+            b'%' => out.push_str("%25"),
+            b'?' => out.push_str("%3F"),
+            _ => out.push(b as char),
+        }
+    }
+    out
+}
+
 impl MediaSession {
     pub fn new<F>(hwnd: Option<*mut std::ffi::c_void>, on_action: F) -> Option<Self>
     where
@@ -43,12 +61,13 @@ impl MediaSession {
         } else {
             None
         };
+        let encoded_cover = cover_url.map(encode_file_uri);
         let _ = self.controls.set_metadata(MediaMetadata {
             title: Some(title),
             artist: Some(artist),
             album: None,
             duration,
-            cover_url,
+            cover_url: encoded_cover.as_deref(),
         });
     }
 

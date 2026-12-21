@@ -119,6 +119,8 @@
   }
   .btn:hover { background: var(--accent-hover); }
   .btn:active { transform: scale(0.98); }
+  .btn:focus-visible, textarea:focus-visible, a:focus-visible { outline: 2px solid var(--accent-hover); outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
   .btn-green { background: #16a34a; }
   .btn-green:hover { background: var(--green); }
   .btn-sec { background: var(--surface-2); border: 1px solid var(--border); color: var(--text); }
@@ -236,7 +238,7 @@
       <div class="num">1</div>
       <div>
         <strong>Откройте официальную страницу авторизации Яндекса</strong>
-        <a class="btn" href="https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d" target="_blank" rel="noopener noreferrer">Открыть oauth.yandex.ru ↗</a>
+        <a class="btn" href="https://oauth.yandex.ru/authorize?response_type=token&amp;client_id=23cabbbdc6cd418abb4b39c32c41195d" target="_blank" rel="noopener noreferrer">Открыть oauth.yandex.ru ↗</a>
         <div class="url-box">https://oauth.yandex.ru/authorize?response_type=token&amp;client_id=23cabbbdc6cd418abb4b39c32c41195d</div>
       </div>
     </div>
@@ -261,7 +263,7 @@
           <button class="btn" id="extractBtn" type="button" style="margin-top:0">Вытащить и скопировать токен</button>
           <button class="btn btn-sec" id="clearBtn" type="button" style="margin-top:0">Очистить</button>
         </div>
-        <div id="res" class="result"></div>
+        <div id="res" class="result" aria-live="polite"></div>
       </div>
     </div>
   </div>
@@ -279,7 +281,9 @@
     const s = (raw || "").trim();
     if (!s) return "";
     const m = s.match(/access_token=([^&\s#]+)/i);
-    if (m && m[1]) return decodeURIComponent(m[1]).trim();
+    if (m && m[1]) {
+      try { return decodeURIComponent(m[1]).trim(); } catch { return m[1].trim(); }
+    }
     const bare = s.replace(/^OAuth\s+/i, "").replace(/^Bearer\s+/i, "").trim();
     if (/^[A-Za-z0-9._\-]{16,}$/.test(bare)) return bare;
     return "";
@@ -299,6 +303,7 @@
       copied = true;
     } catch {
       const tmp = document.createElement("textarea");
+      tmp.style.cssText = "position:fixed;opacity:0;top:-9999px;left:-9999px";
       tmp.value = tok;
       document.body.appendChild(tmp);
       tmp.select();

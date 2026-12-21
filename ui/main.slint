@@ -44,7 +44,7 @@ export component MainWindow inherits Window {
     title: "FckYandex";
     preferred-width: 1280px;
     preferred-height: 780px;
-    min-width: 1020px;
+    min-width: 1120px;
     min-height: 660px;
     no-frame: true;
     background: Theme.bg-base;
@@ -158,6 +158,7 @@ export component MainWindow inherits Window {
     in property <string> album-view-title: "";
     in property <string> album-view-artist: "";
     in property <string> album-view-artist-id: "";
+    in property <[ArtistChip]> album-view-artists;
     in property <string> album-view-type: "";
     in property <int> album-view-year: 0;
     in property <int> album-view-track-count: 0;
@@ -311,7 +312,7 @@ export component MainWindow inherits Window {
                 }
                 return accept;
             }
-            if (root.active-page == 6 && !search-input.has-focus && ev.modifiers.control && (ev.text == "v" || ev.text == "V" || ev.text == "м" || ev.text == "М" || ev.text == "\u{0016}")) {
+            if (root.active-page == 6 && !search-input.has-focus && !root.settings-token-focused && ev.modifiers.control && (ev.text == "v" || ev.text == "V" || ev.text == "м" || ev.text == "М" || ev.text == "\u{0016}")) {
                 root.paste-playlist-url();
                 return accept;
             }
@@ -332,13 +333,17 @@ export component MainWindow inherits Window {
                     root.fullscreen-open = false;
                     return accept;
                 }
+                if (root.home-karaoke-open) {
+                    root.home-karaoke-open = false;
+                    return accept;
+                }
                 if (search-input.has-focus) {
                     key-scope.focus();
                     return accept;
                 }
                 return reject;
             }
-            if (search-input.has-focus) {
+            if (search-input.has-focus || root.settings-token-focused || root.settings-playlist-focused) {
                 return reject;
             }
             if (ev.text == " ") {
@@ -763,7 +768,7 @@ export component MainWindow inherits Window {
                             spacing: 24px;
 
                             VerticalLayout {
-                                width: min(370px, max(Theme.side-col-w, root.width * 0.22));
+                                width: min(350px, max(240px, root.width * 0.22));
                                 spacing: 12px;
                                 alignment: center;
 
@@ -959,9 +964,9 @@ export component MainWindow inherits Window {
                             }
 
                             center-col := VerticalLayout {
-                                property <length> side-w: min(370px, max(Theme.side-col-w, root.width * 0.22));
+                                property <length> side-w: min(350px, max(240px, root.width * 0.22));
                                 property <length> max-col-art: (root.width - 58px - 56px - 48px - 2 * side-w) - 210px;
-                                property <length> hero-art-size: max(200px, min(420px, min(root.height - 395px, max-col-art)));
+                                property <length> hero-art-size: max(180px, min(420px, min(root.height - 395px, max-col-art)));
                                 horizontal-stretch: 1;
                                 alignment: center;
                                 spacing: 16px;
@@ -1043,7 +1048,7 @@ export component MainWindow inherits Window {
                                             enabled: root.has-current-track;
                                             mouse-cursor: pointer;
                                             clicked => {
-                                                root.open-album(root.current-track.album-id, root.current-track.title, root.current-track.artist);
+                                                root.open-album(root.current-track.album-id, root.current-track.album != "" ? root.current-track.album : root.current-track.title, root.current-track.artist);
                                             }
                                         }
                                     }
@@ -1397,7 +1402,7 @@ export component MainWindow inherits Window {
                             }
 
                             VerticalLayout {
-                                width: min(370px, max(Theme.side-col-w, root.width * 0.22));
+                                width: min(350px, max(240px, root.width * 0.22));
                                 spacing: 12px;
                                 alignment: center;
 
@@ -1464,9 +1469,8 @@ export component MainWindow inherits Window {
                                     if root.upcoming-tracks.length > 0 : VerticalLayout {
                                         spacing: 8px;
                                         alignment: start;
-                                        for tr[qi] in root.upcoming-tracks : TrackRowCard {
-                                            visible: qi < 6;
-                                            height: qi < 6 ? 60px : 0px;
+                                        for tr in root.upcoming-tracks : TrackRowCard {
+                                            height: 60px;
                                             track: tr;
                                             is-current: false;
                                             show-source: false;
@@ -1824,6 +1828,7 @@ export component MainWindow inherits Window {
                             album-title: root.album-view-title;
                             album-artist: root.album-view-artist;
                             album-artist-id: root.album-view-artist-id;
+                            album-artists: root.album-view-artists;
                             release-type: root.album-view-type;
                             release-year: root.album-view-year;
                             track-count: root.album-view-track-count;
@@ -1852,6 +1857,7 @@ export component MainWindow inherits Window {
                         if root.active-page == 9 : LocalSongsView {
                             width: 100%; height: 100%;
                             tracks: root.local-tracks;
+                            total-count: root.local-tracks-count;
                             has-more: root.local-has-more;
                             current-track-key: root.current-track.key;
                             play-track(k) => { root.play-track(k); }
@@ -1889,7 +1895,7 @@ export component MainWindow inherits Window {
                                 root.fullscreen-open = true;
                             }
                             open-album => {
-                                root.open-album(root.current-track.album-id, root.current-track.title, root.current-track.artist);
+                                root.open-album(root.current-track.album-id, root.current-track.album != "" ? root.current-track.album : root.current-track.title, root.current-track.artist);
                             }
                             open-artist => {
                                 root.open-artist(root.current-track.artist, root.current-track.artist-id);
@@ -1941,9 +1947,10 @@ export component MainWindow inherits Window {
                             mode <=> root.fullscreen-mode;
 
                             close => { root.fullscreen-open = false; }
+                            ensure-lyrics => { root.ensure-current-lyrics(); }
                             open-album => {
                                 root.fullscreen-open = false;
-                                root.open-album(root.current-track.album-id, root.current-track.title, root.current-track.artist);
+                                root.open-album(root.current-track.album-id, root.current-track.album != "" ? root.current-track.album : root.current-track.title, root.current-track.artist);
                             }
                             open-artist => {
                                 root.fullscreen-open = false;
@@ -2077,7 +2084,7 @@ export component MainWindow inherits Window {
 
             Rectangle {
                 height: 36px;
-                width: toast-row.preferred-width;
+                width: min(toast-row.preferred-width, min(560px, parent.width - 48px));
                 x: (parent.width + (root.auth-gate-open ? 0px : Theme.sidebar-w) - self.width) / 2;
                 y: root.toast-visible ? 54px : 44px;
                 opacity: root.toast-visible ? 1.0 : 0.0;
@@ -2087,6 +2094,7 @@ export component MainWindow inherits Window {
                 background: Theme.surface-elevated;
                 border-width: 1px;
                 border-color: Theme.border-tooltip;
+                clip: true;
 
                 animate opacity { duration: Theme.dur-panel; easing: ease-out; }
                 animate y { duration: Theme.dur-panel; easing: ease-out; }
@@ -2098,11 +2106,13 @@ export component MainWindow inherits Window {
                     alignment: center;
 
                     Text {
+                        horizontal-stretch: 1;
                         text: root.toast-text;
                         color: Theme.text-primary;
                         font-size: Theme.text-card;
                         font-weight: 500;
                         vertical-alignment: center;
+                        overflow: elide;
                     }
 
                     if root.toast-has-undo : Rectangle {

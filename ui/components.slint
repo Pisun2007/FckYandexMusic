@@ -710,7 +710,7 @@ export component TrackRowCard inherits Rectangle {
                         tr-art-ta := TouchArea {
                             enabled: root.link-artist;
                             mouse-cursor: root.link-artist ? pointer : default;
-                            clicked => { root.artist-clicked(); }
+                            clicked => { root.artist-chip-clicked(root.track.artist, root.track.artist-id); }
                         }
                     }
 
@@ -777,7 +777,7 @@ export component TrackRowCard inherits Rectangle {
 
         VerticalLayout {
             alignment: center;
-            width: 36px;
+            min-width: 38px;
             Text {
                 text: root.track.duration;
                 color: Theme.text-muted;

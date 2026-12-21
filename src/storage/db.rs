@@ -809,7 +809,10 @@ impl Database {
     }
 
     pub fn block_artist(&self, artist_name: &str) -> rusqlite::Result<()> {
-        let norm = normalize_text(artist_name);
+        let norm = artist_names_norm(artist_name)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| normalize_text(artist_name));
         if norm.is_empty() {
             return Ok(());
         }
@@ -818,8 +821,46 @@ impl Database {
              VALUES (?1, ?2, ?3)",
             params![norm, artist_name.trim(), now_unix()],
         )?;
-        self.bump_artist_weight(artist_name, -50.0)?;
+        self.bump_artist_weight(&norm, -50.0)?;
         Ok(())
+    }
+
+    pub fn unblock_artist(&self, artist_name: &str) -> rusqlite::Result<()> {
+        let norm = artist_names_norm(artist_name)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| normalize_text(artist_name));
+        if norm.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "DELETE FROM blocked_artists WHERE artist_norm = ?1",
+            params![norm],
+        )?;
+        self.conn.execute(
+            "DELETE FROM artist_weights WHERE artist_norm = ?1 AND weight < 0",
+            params![norm],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_missing_local_tracks(&self, valid_keys: &HashSet<String>) {
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT key FROM tracks WHERE local_path IS NOT NULL")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                let stale: Vec<String> = rows
+                    .flatten()
+                    .filter(|k| !valid_keys.contains(k))
+                    .collect();
+                for k in stale {
+                    let _ = self
+                        .conn
+                        .execute("DELETE FROM tracks WHERE key = ?1", params![k]);
+                }
+            }
+        }
     }
 
     pub fn blocked_artists(&self) -> HashSet<String> {

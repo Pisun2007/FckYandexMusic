@@ -1,7 +1,8 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -461,9 +462,23 @@ pub fn load_saved_hotkey(prefix: &str) -> Option<HotkeySpec> {
     }
 }
 
-pub fn save_hotkey(prefix: &str, spec: Option<&HotkeySpec>) {
+fn write_settings_atomic(content: &str) {
     let dir = app_data_dir();
     let _ = fs::create_dir_all(&dir);
+    let dest = settings_file();
+    let tmp = dir.join(format!("settings.ini.{}.tmp", std::process::id()));
+    if fs::write(&tmp, content).is_ok() {
+        let _ = fs::remove_file(&dest);
+        if fs::rename(&tmp, &dest).is_err() {
+            let _ = fs::write(&dest, content);
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::write(&dest, content);
+    }
+}
+
+pub fn save_hotkey(prefix: &str, spec: Option<&HotkeySpec>) {
     let k_mods = format!("{}_mods=", prefix);
     let k_vk = format!("{}_vk=", prefix);
     let k_vk2 = format!("{}_vk2=", prefix);
@@ -493,7 +508,7 @@ pub fn save_hotkey(prefix: &str, spec: Option<&HotkeySpec>) {
             lines.push(k_label);
         }
     }
-    let _ = fs::write(settings_file(), lines.join("\n") + "\n");
+    write_settings_atomic(&(lines.join("\n") + "\n"));
 }
 
 pub fn sanitize_token(raw: &str) -> String {
@@ -697,8 +712,6 @@ pub fn load_bg_theme() -> String {
 }
 
 pub fn save_setting(key: &str, value: &str) {
-    let dir = app_data_dir();
-    let _ = fs::create_dir_all(&dir);
     let mut lines: Vec<String> = fs::read_to_string(settings_file())
         .unwrap_or_default()
         .lines()
@@ -710,12 +723,12 @@ pub fn save_setting(key: &str, value: &str) {
         .map(|l| l.to_string())
         .collect();
     lines.push(format!("{}={}", key, value.trim()));
-    let _ = fs::write(settings_file(), lines.join("\n") + "\n");
+    write_settings_atomic(&(lines.join("\n") + "\n"));
 }
 
 pub struct GlobalHotkeyManager {
     tx: Sender<(HotkeyAction, Option<HotkeySpec>)>,
-    last_ok: Arc<Mutex<bool>>,
+    paused: Arc<AtomicBool>,
 }
 
 fn hotkey_slot(action: HotkeyAction) -> usize {
@@ -794,7 +807,7 @@ impl GlobalHotkeyManager {
         F: Fn(HotkeyAction) + Send + 'static,
     {
         let (tx, rx) = mpsc::channel::<(HotkeyAction, Option<HotkeySpec>)>();
-        let last_ok = Arc::new(Mutex::new(true));
+        let paused = Arc::new(AtomicBool::new(false));
         let slots: Arc<Mutex<[Option<HotkeySpec>; 3]>> = Arc::new(Mutex::new([
             initial_mute,
             initial_prev,
@@ -811,20 +824,29 @@ impl GlobalHotkeyManager {
 
         let slots_poll = Arc::clone(&slots);
         let cb_poll = Arc::clone(&trigger_cb);
-        let ok_bg = Arc::clone(&last_ok);
+        let paused_bg = Arc::clone(&paused);
 
         thread::spawn(move || {
             let mut prev_active = [false; 3];
             loop {
-                while let Ok((act, next)) = rx.try_recv() {
-                    let idx = hotkey_slot(act);
-                    if let Ok(mut sg) = slots_poll.lock() {
-                        sg[idx] = next;
+                loop {
+                    match rx.try_recv() {
+                        Ok((act, next)) => {
+                            let idx = hotkey_slot(act);
+                            let is_down_now = next.as_ref().map(|s| is_vk_down(s.vk)).unwrap_or(false);
+                            if let Ok(mut sg) = slots_poll.lock() {
+                                sg[idx] = next;
+                            }
+                            prev_active[idx] = is_down_now;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => return,
                     }
-                    prev_active[idx] = false;
-                    if let Ok(mut g) = ok_bg.lock() {
-                        *g = true;
-                    }
+                }
+                if paused_bg.load(Ordering::Relaxed) {
+                    prev_active = [true; 3];
+                    thread::sleep(std::time::Duration::from_millis(25));
+                    continue;
                 }
                 let snapshot = slots_poll.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let any_set = snapshot.iter().any(|s| s.is_some());
@@ -848,12 +870,14 @@ impl GlobalHotkeyManager {
             }
         });
 
-        Self { tx, last_ok }
+        Self { tx, paused }
+    }
+
+    pub fn set_paused(&self, p: bool) {
+        self.paused.store(p, Ordering::Relaxed);
     }
 
     pub fn set(&self, action: HotkeyAction, spec: Option<HotkeySpec>) -> bool {
-        let _ = self.tx.send((action, spec));
-        thread::sleep(std::time::Duration::from_millis(20));
-        *self.last_ok.lock().unwrap_or_else(|e| e.into_inner())
+        self.tx.send((action, spec)).is_ok()
     }
 }

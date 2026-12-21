@@ -11,6 +11,7 @@ pub async fn fetch_lyrics(
 ) -> Result<Option<LyricsPayload>, String> {
     let clean_title = strip_title_noise(title);
     let alt_title = clean_title.trim_start_matches('#').trim().to_string();
+    let bare_title = strip_title_parens(&alt_title);
     let primary_artist = clean_artist_noise(
         artist
             .split([',', '&', ';'])
@@ -24,11 +25,13 @@ pub async fn fetch_lyrics(
     } else {
         vec![artist]
     };
-    let title_candidates = if !alt_title.is_empty() && alt_title != clean_title {
-        vec![clean_title.as_str(), alt_title.as_str()]
-    } else {
-        vec![clean_title.as_str()]
-    };
+    let mut title_candidates: Vec<&str> = vec![clean_title.as_str()];
+    if !alt_title.is_empty() && alt_title != clean_title {
+        title_candidates.push(alt_title.as_str());
+    }
+    if !bare_title.is_empty() && !title_candidates.contains(&bare_title.as_str()) {
+        title_candidates.push(bare_title.as_str());
+    }
     for cand_title in &title_candidates {
         for cand_artist in &artist_candidates {
             if !cand_title.is_empty() && !cand_artist.is_empty() {
@@ -53,13 +56,39 @@ pub async fn fetch_lyrics(
     }
 
     let mut best_plain_lrclib: Option<LyricsPayload> = None;
+    let title_norm = crate::models::normalize_text(&bare_title);
+    let artist_norm = crate::models::normalize_text(&primary_artist);
+    for cand_title in &title_candidates {
+        if cand_title.is_empty() || primary_artist.is_empty() {
+            continue;
+        }
+        if let Ok(resp) = http
+            .get("https://lrclib.net/api/search")
+            .query(&[
+                ("track_name", *cand_title),
+                ("artist_name", primary_artist.as_str()),
+            ])
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(arr) = val.as_array() {
+                        if let Some(p) = pick_best_lrclib_item(arr, &title_norm, &artist_norm, duration_secs, &mut best_plain_lrclib) {
+                            return Ok(Some(p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut queries = vec![format!("{} {}", artist, clean_title)];
     if !primary_artist.is_empty() && primary_artist != artist {
         queries.push(format!("{} {}", primary_artist, clean_title));
     }
-    if !alt_title.is_empty() && alt_title != clean_title {
-        queries.push(format!("{} {}", primary_artist, alt_title));
-        queries.push(alt_title.clone());
+    if !bare_title.is_empty() && bare_title != clean_title {
+        queries.push(format!("{} {}", primary_artist, bare_title));
     }
 
     for q in &queries {
@@ -85,24 +114,7 @@ pub async fn fetch_lyrics(
             continue;
         };
 
-        let mut best_synced: Option<(i32, LyricsPayload)> = None;
-        for item in arr {
-            let Some(p) = parse_lrclib_object(item, duration_secs) else { continue };
-            let d = item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i32;
-            let diff = if duration_secs > 0 && d > 0 {
-                (duration_secs - d).abs()
-            } else {
-                0
-            };
-            if p.has_synced {
-                if best_synced.as_ref().map(|(bd, _)| diff < *bd).unwrap_or(true) {
-                    best_synced = Some((diff, p));
-                }
-            } else if best_plain_lrclib.is_none() && !p.plain_lines.is_empty() {
-                best_plain_lrclib = Some(p);
-            }
-        }
-        if let Some((_, p)) = best_synced {
+        if let Some(p) = pick_best_lrclib_item(arr, &title_norm, &artist_norm, duration_secs, &mut best_plain_lrclib) {
             return Ok(Some(p));
         }
     }
@@ -112,12 +124,14 @@ pub async fn fetch_lyrics(
     }
 
     for cand_title in &title_candidates {
-        if let Ok(Some(genius_plain)) = fetch_genius_lyrics(http, cand_title, &primary_artist).await {
-            return Ok(Some(LyricsPayload {
-                has_synced: false,
-                lines: Vec::new(),
-                plain_lines: genius_plain,
-            }));
+        for cand_artist in &artist_candidates {
+            if let Ok(Some(genius_plain)) = fetch_genius_lyrics(http, cand_title, cand_artist).await {
+                return Ok(Some(LyricsPayload {
+                    has_synced: false,
+                    lines: Vec::new(),
+                    plain_lines: genius_plain,
+                }));
+            }
         }
     }
 
@@ -132,6 +146,84 @@ pub async fn fetch_lyrics(
     }
 
     Ok(None)
+}
+
+fn pick_best_lrclib_item(
+    arr: &[Value],
+    title_norm: &str,
+    artist_norm: &str,
+    duration_secs: i32,
+    best_plain: &mut Option<LyricsPayload>,
+) -> Option<LyricsPayload> {
+    let mut best_synced: Option<(i32, LyricsPayload)> = None;
+    for item in arr {
+        let it_title = crate::models::normalize_text(
+            item.get("trackName").and_then(|v| v.as_str()).unwrap_or(""),
+        );
+        let it_artist = crate::models::normalize_text(
+            item.get("artistName").and_then(|v| v.as_str()).unwrap_or(""),
+        );
+        let title_ok = title_norm.is_empty()
+            || it_title == title_norm
+            || it_title.contains(title_norm)
+            || title_norm.contains(&it_title);
+        let artist_ok = artist_norm.is_empty()
+            || it_artist.contains(artist_norm)
+            || artist_norm.contains(&it_artist);
+        if !title_ok || !artist_ok {
+            continue;
+        }
+        let Some(p) = parse_lrclib_object(item, duration_secs) else { continue };
+        let d = item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i32;
+        let diff = if duration_secs > 0 && d > 0 {
+            (duration_secs - d).abs()
+        } else {
+            60
+        };
+        if p.has_synced {
+            if best_synced.as_ref().map(|(bd, _)| diff < *bd).unwrap_or(true) {
+                best_synced = Some((diff, p));
+            }
+        } else if best_plain.is_none() && !p.plain_lines.is_empty() {
+            *best_plain = Some(p);
+        }
+    }
+    best_synced.map(|(_, p)| p)
+}
+
+fn strip_title_parens(title: &str) -> String {
+    let mut s = title.trim().to_string();
+    for sep in [" - ", " — ", " | "] {
+        if let Some(pos) = s.find(sep) {
+            let head = s[..pos].trim();
+            if head.chars().count() >= 2 {
+                s = head.to_string();
+            }
+        }
+    }
+    loop {
+        let trimmed = s.trim();
+        if trimmed.ends_with(')') {
+            if let Some(open) = trimmed.rfind('(') {
+                let head = trimmed[..open].trim();
+                if head.chars().count() >= 2 {
+                    s = head.to_string();
+                    continue;
+                }
+            }
+        }
+        if trimmed.ends_with(']') {
+            if let Some(open) = trimmed.rfind('[') {
+                let head = trimmed[..open].trim();
+                if head.chars().count() >= 2 {
+                    s = head.to_string();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    s.trim().to_string()
 }
 
 fn payload_is_paywall(p: &LyricsPayload) -> bool {
@@ -229,35 +321,56 @@ async fn fetch_genius_lyrics(
         return Ok(None);
     }
     let val: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let title_low = title.to_lowercase();
+    let title_norm = crate::models::normalize_text(title);
+    let artist_norm = crate::models::normalize_text(artist);
     let mut song_url: Option<String> = None;
+    let mut fallback_url: Option<String> = None;
     if let Some(sections) = val
         .get("response")
         .and_then(|r| r.get("sections"))
         .and_then(|s| s.as_array())
     {
         for sec in sections {
-            if sec.get("type").and_then(|v| v.as_str()) != Some("song") {
+            let stype = sec.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if stype != "song" && stype != "top_hit" {
                 continue;
             }
             if let Some(hits) = sec.get("hits").and_then(|h| h.as_array()) {
                 for hit in hits {
+                    if stype == "top_hit"
+                        && hit.get("type").and_then(|v| v.as_str()) != Some("song")
+                    {
+                        continue;
+                    }
                     let Some(res) = hit.get("result") else { continue };
                     let url = res.get("url").and_then(|v| v.as_str()).unwrap_or("");
                     if !url.starts_with("https://genius.com/") {
                         continue;
                     }
-                    let ht = res
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    if ht == title_low || ht.contains(&title_low) || title_low.contains(&ht) {
+                    let ht = crate::models::normalize_text(
+                        res.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                    );
+                    let ha = crate::models::normalize_text(
+                        res.get("artist_names")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| {
+                                res.get("primary_artist")
+                                    .and_then(|p| p.get("name"))
+                                    .and_then(|v| v.as_str())
+                            })
+                            .unwrap_or(""),
+                    );
+                    let title_match = !title_norm.is_empty()
+                        && (ht == title_norm || ht.contains(&title_norm) || title_norm.contains(&ht));
+                    let artist_match = artist_norm.is_empty()
+                        || ha.contains(&artist_norm)
+                        || artist_norm.contains(&ha);
+                    if title_match && artist_match {
                         song_url = Some(url.to_string());
                         break;
                     }
-                    if song_url.is_none() {
-                        song_url = Some(url.to_string());
+                    if title_match && fallback_url.is_none() {
+                        fallback_url = Some(url.to_string());
                     }
                 }
             }
@@ -266,7 +379,7 @@ async fn fetch_genius_lyrics(
             }
         }
     }
-    let Some(url) = song_url else { return Ok(None) };
+    let Some(url) = song_url.or(fallback_url) else { return Ok(None) };
     let page = http
         .get(&url)
         .header(
@@ -290,9 +403,18 @@ async fn fetch_genius_lyrics(
 
 pub fn extract_genius_lyrics_from_html(html: &str) -> Vec<String> {
     let mut lines = Vec::new();
-    let marker = "data-lyrics-container=\"true\"";
     let mut search_from = 0usize;
-    while let Some(rel) = html[search_from..].find(marker) {
+    while search_from < html.len() {
+        let next_dq = html[search_from..].find("data-lyrics-container=\"true\"");
+        let next_sq = html[search_from..].find("data-lyrics-container='true'");
+        let Some(rel) = (match (next_dq, next_sq) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }) else {
+            break;
+        };
         let start_attr = search_from + rel;
         let Some(gt_rel) = html[start_attr..].find('>') else { break };
         let body_start = start_attr + gt_rel + 1;
@@ -332,6 +454,9 @@ pub fn extract_genius_lyrics_from_html(html: &str) -> Vec<String> {
                 continue;
             }
             if t.contains("Contributors") && t.contains("Lyrics") {
+                continue;
+            }
+            if t == "Read More" || t.ends_with("Embed") && t.len() <= 16 || t.starts_with("You might also like") {
                 continue;
             }
             lines.push(t.to_string());
@@ -400,24 +525,53 @@ fn parse_lrclib_object(val: &Value, duration_secs: i32) -> Option<LyricsPayload>
 }
 
 pub fn parse_lrc(raw: &str, duration_secs: i32) -> Vec<LyricEntry> {
-    let mut stamped: Vec<(u64, String, Vec<(u64, String)>)> = Vec::new();
+    let mut offset_ms: i64 = 0;
     for line in raw.lines() {
         let trimmed = line.trim();
-        if !trimmed.starts_with('[') {
+        let low = trimmed.to_ascii_lowercase();
+        if let Some(rest) = low.strip_prefix("[offset:") {
+            if let Some(end) = rest.find(']') {
+                if let Ok(v) = rest[..end].trim().parse::<i64>() {
+                    offset_ms = v.clamp(-10_000, 10_000);
+                }
+            }
+        }
+    }
+    let apply_offset = |ms: u64| -> u64 { (ms as i64 - offset_ms).max(0) as u64 };
+
+    let mut stamped: Vec<(u64, String, Vec<(u64, String)>)> = Vec::new();
+    for line in raw.lines() {
+        let mut rest = line.trim();
+        let mut line_timestamps: Vec<u64> = Vec::new();
+        while rest.starts_with('[') {
+            let Some(end_bracket) = rest.find(']') else { break };
+            let ts_str = &rest[1..end_bracket];
+            if let Some(ms) = parse_lrc_timestamp(ts_str) {
+                line_timestamps.push(apply_offset(ms));
+                rest = rest[end_bracket + 1..].trim_start();
+            } else {
+                break;
+            }
+        }
+        if line_timestamps.is_empty() {
             continue;
         }
-        let Some(end_bracket) = trimmed.find(']') else { continue };
-        let ts_str = &trimmed[1..end_bracket];
-        let content = trimmed[end_bracket + 1..].trim();
+        let content = rest.trim();
         if content.is_empty() {
             continue;
         }
-        let Some(line_ms) = parse_lrc_timestamp(ts_str) else { continue };
-        let (clean_text, word_marks) = parse_enhanced_words(content, line_ms);
-        if clean_text.trim().is_empty() {
-            continue;
+        for line_ms in line_timestamps {
+            let (clean_text, mut word_marks) = parse_enhanced_words(content, line_ms);
+            if clean_text.trim().is_empty() {
+                continue;
+            }
+            if offset_ms != 0 {
+                for (wms, _) in &mut word_marks {
+                    *wms = apply_offset(*wms);
+                }
+            }
+            stamped.push((line_ms, clean_text, word_marks));
         }
-        stamped.push((line_ms, clean_text, word_marks));
     }
     stamped.sort_by_key(|(ms, _, _)| *ms);
     let dur_ms = (duration_secs.max(0) as u64) * 1000;
@@ -455,13 +609,12 @@ fn parse_enhanced_words(content: &str, line_start_ms: u64) -> (String, Vec<(u64,
         let before = &rest[..open];
         if !before.is_empty() {
             clean.push_str(before);
-            if found_tag {
-                marks.push((cur_ts, before.to_string()));
-            }
+            marks.push((cur_ts, before.to_string()));
         }
         let after_open = &rest[open + 1..];
         let Some(close) = after_open.find('>') else {
             clean.push_str(&rest[open..]);
+            marks.push((cur_ts, rest[open..].to_string()));
             rest = "";
             break;
         };
