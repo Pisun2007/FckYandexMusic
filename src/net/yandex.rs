@@ -1,0 +1,1046 @@
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use reqwest::Client;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::models::{contains_cyrillic, make_track_key, Track};
+
+const BASE_URL: &str = "https://api.music.yandex.net";
+const SIGN_SECRET: &str = "kzqU4XhfCaY6B6JTHODeq5";
+const CLIENT_HEADER: &str = "YandexMusicDesktopAppWindows/5.42.0";
+const AUDIO_CODECS: [&str; 5] = ["mp3", "flac", "aac", "aac-mp4", "flac-mp4"];
+
+pub const NO_TOKEN_MESSAGE: &str =
+    "Токен Яндекс Музыки не указан. Войдите с помощью OAuth-токена.";
+
+#[derive(Clone, Debug)]
+pub struct AccountInfo {
+    pub login: String,
+    pub display_name: String,
+    pub has_plus: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum TokenCheckError {
+    Unauthorized(String),
+    Network(String),
+}
+
+impl TokenCheckError {
+    pub fn message(&self) -> &str {
+        match self {
+            TokenCheckError::Unauthorized(m) | TokenCheckError::Network(m) => m.as_str(),
+        }
+    }
+}
+
+pub async fn verify_token(http: &Client, raw_token: &str) -> Result<AccountInfo, TokenCheckError> {
+    let token = raw_token.trim();
+    if token.is_empty() {
+        return Err(TokenCheckError::Unauthorized(
+            "Введите OAuth-токен Яндекс Музыки.".to_string(),
+        ));
+    }
+    if token.len() < 16 || token.chars().any(|c| c.is_whitespace()) {
+        return Err(TokenCheckError::Unauthorized(
+            "Неверный формат токена. Вставьте сам токен (y0_...) или полную ссылку с access_token=.".to_string(),
+        ));
+    }
+
+    let url = format!("{}/account/status", BASE_URL);
+    let resp = http
+        .get(&url)
+        .header("Authorization", format!("OAuth {}", token))
+        .header("X-Yandex-Music-Client", CLIENT_HEADER)
+        .header("X-Yandex-Music-Frontend", "new")
+        .header("X-Yandex-Music-Without-Invocation-Info", "1")
+        .send()
+        .await
+        .map_err(|e| {
+            TokenCheckError::Network(format!(
+                "Нет связи с Яндекс Музыкой: проверьте интернет и повторите ({})",
+                e
+            ))
+        })?;
+
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| TokenCheckError::Network(format!("Ошибка чтения ответа Яндекс Музыки: {}", e)))?;
+
+    if status.as_u16() == 401 || status.as_u16() == 403 {
+        return Err(TokenCheckError::Unauthorized(format!(
+            "Токен недействителен или истёк (HTTP {}). Проверьте токен или получите новый по инструкции ниже.",
+            status.as_u16()
+        )));
+    }
+    if !status.is_success() {
+        let detail = extract_error_detail(&text);
+        return Err(TokenCheckError::Network(format!(
+            "Яндекс Музыка вернула HTTP {}{}{}",
+            status.as_u16(),
+            if detail.is_empty() { "" } else { " — " },
+            detail
+        )));
+    }
+
+    let val: Value = serde_json::from_str(&text)
+        .map_err(|_| TokenCheckError::Network("Некорректный ответ от сервера Яндекс Музыки.".to_string()))?;
+    let res = unwrap_result(val);
+    let acct = res.get("account");
+    let uid = acct
+        .and_then(|a| a.get("uid"))
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(0);
+    let login = acct
+        .and_then(|a| a.get("login"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let display_name = acct
+        .and_then(|a| a.get("displayName").or_else(|| a.get("fullName")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let has_plus = res
+        .get("plus")
+        .and_then(|p| p.get("hasPlus"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    if uid == 0 && login.is_empty() {
+        return Err(TokenCheckError::Unauthorized(
+            "Этот токен не привязан к аккаунту Яндекс Музыки (проверьте, что скопировали его полностью)."
+                .to_string(),
+        ));
+    }
+
+    let shown = if !login.is_empty() {
+        login
+    } else {
+        format!("uid {uid}")
+    };
+    Ok(AccountInfo {
+        display_name: if display_name.is_empty() { shown.clone() } else { display_name },
+        login: shown,
+        has_plus,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedStream {
+    pub url: String,
+    pub ext: String,
+    pub lossless: bool,
+    pub bitrate_kbps: i32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RotorBatch {
+    pub tracks: Vec<Track>,
+    pub batch_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct YandexClient {
+    http: Client,
+    token: Arc<RwLock<Option<String>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaylistRef {
+    Uuid(String),
+    UserKind { owner: String, kind: String },
+}
+
+pub fn parse_playlist_ref(raw: &str) -> Option<PlaylistRef> {
+    let s = raw.trim().split('?').next()?.split('#').next()?.trim_end_matches('/');
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(pos) = s.find("/users/") {
+        let rest = &s[pos + "/users/".len()..];
+        let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.len() >= 3 && parts[1].eq_ignore_ascii_case("playlists") {
+            return Some(PlaylistRef::UserKind {
+                owner: parts[0].to_string(),
+                kind: parts[2].to_string(),
+            });
+        }
+    }
+    if let Some(pos) = s.find("/playlists/") {
+        let after = &s[pos + "/playlists/".len()..];
+        let id = after.split('/').next().unwrap_or("").trim();
+        if id.len() >= 8 {
+            return Some(PlaylistRef::Uuid(id.to_string()));
+        }
+    }
+    if s.len() >= 8 && !s.contains('/') && !s.contains(' ') {
+        return Some(PlaylistRef::Uuid(s.to_string()));
+    }
+    None
+}
+
+impl YandexClient {
+    pub fn new(http: Client, token: Option<String>) -> Self {
+        Self {
+            http,
+            token: Arc::new(RwLock::new(token.filter(|t| !t.trim().is_empty()))),
+        }
+    }
+
+    pub fn set_token(&self, token: Option<String>) {
+        let cleaned = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        *self.token.write().unwrap_or_else(|e| e.into_inner()) = cleaned;
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn token_value(&self) -> Result<String, String> {
+        self.token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| NO_TOKEN_MESSAGE.to_string())
+    }
+
+    pub async fn get_json(&self, path: &str, query: &[(&str, String)]) -> Result<Value, String> {
+        let token = self.token_value()?;
+        let url = format!("{}{}", BASE_URL, path);
+        let mut req = self
+            .http
+            .get(&url)
+            .header("Authorization", format!("OAuth {}", token))
+            .header("X-Yandex-Music-Client", CLIENT_HEADER)
+            .header("X-Yandex-Music-Frontend", "new")
+            .header("X-Yandex-Music-Without-Invocation-Info", "1");
+        if !query.is_empty() {
+            req = req.query(query);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Яндекс Музыка: сеть недоступна ({})", e))?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| format!("Яндекс Музыка: {}", e))?;
+        if !status.is_success() {
+            let detail = extract_error_detail(&text);
+            let msg = if status.as_u16() == 401 {
+                format!(
+                    "Яндекс Музыка: неверный или просроченный токен (HTTP 401){}{}",
+                    if detail.is_empty() { "" } else { " — " },
+                    detail
+                )
+            } else {
+                format!(
+                    "Яндекс Музыка: HTTP {}{}{}",
+                    status.as_u16(),
+                    if detail.is_empty() { "" } else { " — " },
+                    detail
+                )
+            };
+            return Err(msg);
+        }
+        let val: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("Яндекс Музыка: некорректный ответ ({})", e))?;
+        Ok(unwrap_result(val))
+    }
+
+    pub async fn search_tracks(&self, text: &str) -> Result<Vec<Track>, String> {
+        let val = self
+            .get_json(
+                "/search",
+                &[
+                    ("text", text.to_string()),
+                    ("type", "track".to_string()),
+                    ("page", "0".to_string()),
+                    ("nocorrect", "false".to_string()),
+                ],
+            )
+            .await?;
+        let mut out = Vec::new();
+        if let Some(arr) = val
+            .get("tracks")
+            .and_then(|t| t.get("results"))
+            .and_then(|r| r.as_array())
+        {
+            for item in arr {
+                if let Some(t) = parse_track(item) {
+                    out.push(t);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn search_artists(&self, text: &str) -> Result<Vec<Value>, String> {
+        let val = self
+            .get_json(
+                "/search",
+                &[
+                    ("text", text.to_string()),
+                    ("type", "artist".to_string()),
+                    ("page", "0".to_string()),
+                    ("nocorrect", "false".to_string()),
+                ],
+            )
+            .await?;
+        Ok(val
+            .get("artists")
+            .and_then(|a| a.get("results"))
+            .and_then(|r| r.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub async fn search_albums(&self, text: &str) -> Result<Vec<Value>, String> {
+        let val = self
+            .get_json(
+                "/search",
+                &[
+                    ("text", text.to_string()),
+                    ("type", "album".to_string()),
+                    ("page", "0".to_string()),
+                    ("nocorrect", "false".to_string()),
+                ],
+            )
+            .await?;
+        Ok(val
+            .get("albums")
+            .and_then(|a| a.get("results"))
+            .and_then(|r| r.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub async fn chart_tracks(&self, region: &str) -> Result<Vec<Track>, String> {
+        let val = self
+            .get_json("/chart/tracks", &[("region", region.to_string())])
+            .await?;
+        let mut out = Vec::new();
+        if let Some(arr) = val.get("chartPositions").and_then(|c| c.as_array()) {
+            for pos in arr {
+                if let Some(t) = pos.get("track").and_then(parse_track) {
+                    out.push(t);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn new_release_album_ids(&self, region: &str) -> Result<Vec<String>, String> {
+        let val = self
+            .get_json(
+                "/landing-blocks/new-releases",
+                &[("region", region.to_string())],
+            )
+            .await?;
+        let mut out = Vec::new();
+        if let Some(arr) = val.get("newReleases").and_then(|n| n.as_array()) {
+            for item in arr {
+                if let Some(id) = item
+                    .get("album")
+                    .and_then(|a| a.get("id"))
+                    .and_then(val_to_string)
+                {
+                    if !id.is_empty() && !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn rotor_tracks(&self, station: &str, queue_track_id: Option<&str>) -> Result<RotorBatch, String> {
+        let path = format!("/rotor/station/{}/tracks", station);
+        let mut query: Vec<(&str, String)> = vec![("settings2", "true".to_string())];
+        if let Some(q) = queue_track_id {
+            if !q.is_empty() {
+                query.push(("queue", q.to_string()));
+            }
+        }
+        let val = self.get_json(&path, &query).await?;
+        let mut out = Vec::new();
+        if let Some(seq) = val.get("sequence").and_then(|s| s.as_array()) {
+            for item in seq {
+                if item.get("type").and_then(|t| t.as_str()) == Some("track") {
+                    if let Some(t) = item.get("track").and_then(parse_track) {
+                        out.push(t);
+                    }
+                }
+            }
+        }
+        let batch = val
+            .get("batchId")
+            .and_then(|b| b.as_str())
+            .map(|s| s.to_string());
+        Ok(RotorBatch {
+            tracks: out,
+            batch_id: batch,
+        })
+    }
+
+    pub async fn artist_raw(&self, artist_id: &str) -> Result<Value, String> {
+        self.get_json(&format!("/artists/{}", artist_id), &[]).await
+    }
+
+    pub async fn artist_tracks_raw(&self, artist_id: &str, page: u32, page_size: u32) -> Result<Value, String> {
+        self.get_json(
+            &format!("/artists/{}/tracks", artist_id),
+            &[
+                ("page", page.to_string()),
+                ("pageSize", page_size.to_string()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn artist_direct_albums_raw(
+        &self,
+        artist_id: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<Value, String> {
+        self.get_json(
+            &format!("/artists/{}/direct-albums", artist_id),
+            &[
+                ("page", page.to_string()),
+                ("pageSize", page_size.to_string()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn album_with_tracks_raw(&self, album_id: &str) -> Result<Value, String> {
+        self.get_json(
+            &format!("/albums/{}/with-tracks", album_id),
+            &[
+                ("resumeStream", "false".to_string()),
+                ("richTracks", "true".to_string()),
+                ("withListeningFinished", "false".to_string()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn fetch_playlist_tracks(&self, raw_url: &str) -> Result<(String, Vec<Track>), String> {
+        let pref = parse_playlist_ref(raw_url).ok_or_else(|| {
+            "Неверная ссылка на плейлист. Пример: https://music.yandex.ru/playlists/lk.b7322ceb-..."
+                .to_string()
+        })?;
+        let val = match pref {
+            PlaylistRef::UserKind { owner, kind } => {
+                self.get_json(&format!("/users/{owner}/playlists/{kind}"), &[])
+                    .await?
+            }
+            PlaylistRef::Uuid(uuid) => {
+                let first = self
+                    .get_json(
+                        &format!("/playlist/{uuid}"),
+                        &[("rich-tracks", "true".to_string())],
+                    )
+                    .await;
+                match first {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(stripped) = uuid.strip_prefix("lk.") {
+                            self.get_json(
+                                &format!("/playlist/{stripped}"),
+                                &[("rich-tracks", "true".to_string())],
+                            )
+                            .await
+                            .map_err(|_| e)?
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        };
+        let title = val
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Плейлист")
+            .trim()
+            .to_string();
+        let mut tracks = Vec::new();
+        if let Some(arr) = val.get("tracks").and_then(|v| v.as_array()) {
+            for item in arr {
+                let track_obj = item.get("track").unwrap_or(item);
+                if let Some(t) = parse_track(track_obj) {
+                    tracks.push(t);
+                }
+            }
+        }
+        Ok((title, tracks))
+    }
+
+    pub async fn resolve_stream(&self, track_id: &str) -> Result<ResolvedStream, String> {
+        self.resolve_stream_with_codecs(track_id, &AUDIO_CODECS, &["nq", "lossless", "lq"]).await
+    }
+
+    pub async fn resolve_stream_mp3(&self, track_id: &str) -> Result<ResolvedStream, String> {
+        self.resolve_stream_with_codecs(track_id, &["mp3"], &["nq", "lq"]).await
+    }
+
+    async fn resolve_stream_with_codecs(
+        &self,
+        track_id: &str,
+        codecs: &[&str],
+        qualities: &[&str],
+    ) -> Result<ResolvedStream, String> {
+        let _ = self.token_value()?;
+        let codecs_joined = codecs.join(",");
+        let codecs_sign: String = codecs.concat();
+        let mut last_err = String::from("Яндекс Музыка: не удалось получить ссылку на трек");
+
+        for &quality in qualities {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let sign_data = format!("{}{}{}{}{}", ts, track_id, quality, codecs_sign, "raw");
+            let sign = base64_encode(&hmac_sha256(SIGN_SECRET.as_bytes(), sign_data.as_bytes()));
+            let sign = sign.trim_end_matches('=').to_string();
+
+            for _attempt in 0..3 {
+                let query = vec![
+                    ("ts", ts.to_string()),
+                    ("trackId", track_id.to_string()),
+                    ("quality", quality.to_string()),
+                    ("codecs", codecs_joined.clone()),
+                    ("transports", "raw".to_string()),
+                    ("sign", sign.clone()),
+                ];
+                let val = match self.get_json("/get-file-info", &query).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        last_err = e;
+                        break;
+                    }
+                };
+                let Some(info) = val.get("downloadInfo") else {
+                    last_err = format!("Яндекс Музыка: пустой ответ get-file-info ({})", quality);
+                    break;
+                };
+                let returned_id = info.get("trackId").and_then(val_to_string).unwrap_or_default();
+                if returned_id != track_id {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    last_err = format!(
+                        "Яндекс Музыка: вместо трека {} получен рекламный поток {}",
+                        track_id, returned_id
+                    );
+                    continue;
+                }
+                let mut url = info
+                    .get("url")
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if url.is_empty() {
+                    if let Some(arr) = info.get("urls").and_then(|u| u.as_array()) {
+                        for u in arr {
+                            if let Some(s) = u.as_str() {
+                                if !s.trim().is_empty() {
+                                    url = s.trim().to_string();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if url.is_empty() {
+                    last_err = format!("Яндекс Музыка: пустая ссылка потока ({})", quality);
+                    break;
+                }
+                let codec_raw = info.get("codec").and_then(|c| c.as_str()).unwrap_or("mp3");
+                let ext = map_codec_ext(codec_raw).to_string();
+                let lossless = codec_raw.to_ascii_lowercase().starts_with("flac");
+                let bitrate = info.get("bitrate").and_then(|b| b.as_i64()).unwrap_or(0) as i32;
+                return Ok(ResolvedStream {
+                    url,
+                    ext,
+                    lossless,
+                    bitrate_kbps: bitrate.max(0),
+                });
+            }
+        }
+        Err(last_err)
+    }
+}
+
+fn unwrap_result(val: Value) -> Value {
+    if val.get("result").is_some() && val.get("invocationInfo").is_some() {
+        val.get("result").cloned().unwrap_or(Value::Null)
+    } else {
+        val
+    }
+}
+
+fn extract_error_detail(body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        if let Some(e) = v.get("error") {
+            if let Some(m) = e.get("message").and_then(|m| m.as_str()) {
+                let n = e.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                return if n.is_empty() {
+                    m.to_string()
+                } else {
+                    format!("{}: {}", n, m)
+                };
+            }
+        }
+        if let Some(m) = v.get("errorMessage").and_then(|m| m.as_str()) {
+            return m.to_string();
+        }
+        if let Some(m) = v.get("message").and_then(|m| m.as_str()) {
+            return m.to_string();
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        trimmed.chars().take(160).collect()
+    }
+}
+
+pub fn val_to_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+pub fn normalize_cover_uri(raw: &str, size: &str) -> String {
+    let r = raw.trim();
+    if r.is_empty() {
+        return String::new();
+    }
+    let size = if size.is_empty() { "400x400" } else { size };
+    let mut s = if r.starts_with("http://") || r.starts_with("https://") {
+        r.to_string()
+    } else {
+        format!("https://{}", r.trim_start_matches("//"))
+    };
+    if s.contains("%%") {
+        s = s.replace("%%", size);
+    }
+    s
+}
+
+pub fn map_release_type(kind: &str, track_count: i64) -> String {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "single" => "Сингл".to_string(),
+        "ep" => "EP".to_string(),
+        "album" | "compilation" | "live" | "mixtape" => "Альбом".to_string(),
+        "" => {
+            if track_count <= 1 {
+                "Сингл".to_string()
+            } else {
+                "Альбом".to_string()
+            }
+        }
+        _ => {
+            if track_count <= 1 {
+                "Сингл".to_string()
+            } else {
+                "Альбом".to_string()
+            }
+        }
+    }
+}
+
+pub fn map_genre_tag(tag: &str) -> String {
+    let low = tag.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "" => String::new(),
+        "phonk" | "phonkgenre" | "drift phonk" => "Фонк".to_string(),
+        "electronic" | "electronics" | "edm" | "edmgenre" | "dance" | "house" | "techno" | "trance"
+        | "dnb" | "drum and bass" | "dubstep" | "dancepop" | "electro" => "Электроника".to_string(),
+        "postpunk" | "post-punk" | "post rock" | "postrock" => "Пост-панк".to_string(),
+        "ambient" | "ambientgenre" | "chillout" | "lounge" => "Эмбиент".to_string(),
+        "synthwave" | "retrowave" => "Синтвейв".to_string(),
+        "ruspop" | "pop" | "poprock" => "Поп".to_string(),
+        "rusrap" | "rap" | "hip-hop" | "hiphop" | "hip hop" | "trap" => "Рэп".to_string(),
+        "rock" | "rusrock" | "alternative" | "indie" | "indierock" => "Рок".to_string(),
+        "metal" | "hardrock" | "punk" => "Метал".to_string(),
+        "jazz" => "Джаз".to_string(),
+        "classical" | "classic" => "Классика".to_string(),
+        _ => tag.trim().to_string(),
+    }
+}
+
+pub fn map_codec_ext(codec: &str) -> &'static str {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "flac-mp4" | "aac-mp4" | "he-aac-mp4" | "mp4" | "m4a" => "m4a",
+        "flac" => "flac",
+        "aac" | "he-aac" => "aac",
+        "ogg" | "vorbis" => "ogg",
+        "wav" => "wav",
+        _ => "mp3",
+    }
+}
+
+pub fn parse_track(v: &Value) -> Option<Track> {
+    if v.get("available").and_then(|b| b.as_bool()) == Some(false) {
+        return None;
+    }
+    let id = val_to_string(v.get("id")?)?;
+    if id.is_empty() {
+        return None;
+    }
+    let raw_title = v
+        .get("title")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .trim();
+    let title = crate::models::strip_ru_translation(raw_title);
+    if title.is_empty() {
+        return None;
+    }
+
+    let mut artist_names: Vec<String> = Vec::new();
+    let mut artist_id = String::new();
+    if let Some(arr) = v.get("artists").and_then(|a| a.as_array()) {
+        for a in arr {
+            let name = a
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !name.is_empty() {
+                artist_names.push(name);
+            }
+            if artist_id.is_empty() {
+                if let Some(aid) = a.get("id").and_then(val_to_string) {
+                    artist_id = aid;
+                }
+            }
+        }
+    }
+    let artist = if artist_names.is_empty() {
+        "Unknown".to_string()
+    } else {
+        artist_names.join(", ")
+    };
+
+    let album_val = v
+        .get("albums")
+        .and_then(|a| a.as_array())
+        .and_then(|a| a.first());
+    let album = album_val
+        .and_then(|a| a.get("title"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let album_id = album_val
+        .and_then(|a| a.get("id"))
+        .and_then(val_to_string)
+        .unwrap_or_default();
+    let album_kind = album_val
+        .and_then(|a| a.get("type"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+    let track_count = album_val
+        .and_then(|a| a.get("trackCount"))
+        .and_then(|t| t.as_i64())
+        .unwrap_or(0);
+    let album_type = map_release_type(album_kind, track_count);
+    let release_year = album_val
+        .and_then(|a| {
+            a.get("year")
+                .and_then(|y| y.as_i64())
+                .or_else(|| {
+                    a.get("releaseDate")
+                        .and_then(|d| d.as_str())
+                        .and_then(|s| s.get(..4))
+                        .and_then(|s| s.parse::<i64>().ok())
+                })
+                .map(|y| y as i32)
+        })
+        .unwrap_or(0);
+
+    let raw_genre = album_val
+        .and_then(|a| a.get("genre"))
+        .and_then(|g| g.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let genre = map_genre_tag(&raw_genre);
+
+    let cover_raw = v
+        .get("coverUri")
+        .and_then(|c| c.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| v.get("ogImage").and_then(|c| c.as_str()))
+        .or_else(|| {
+            album_val.and_then(|a| {
+                a.get("coverUri")
+                    .and_then(|c| c.as_str())
+                    .or_else(|| a.get("ogImage").and_then(|c| c.as_str()))
+                    .or_else(|| a.get("cover").and_then(|c| c.get("uri")).and_then(|c| c.as_str()))
+            })
+        })
+        .unwrap_or("");
+    let artwork_url = normalize_cover_uri(cover_raw, "400x400");
+
+    let label = album_val
+        .and_then(|a| a.get("labels"))
+        .and_then(|l| l.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|l| {
+                    l.as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| l.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                })
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+
+    let duration_ms = v
+        .get("durationMs")
+        .and_then(|d| d.as_i64().or_else(|| d.as_f64().map(|f| f as i64)))
+        .unwrap_or(0);
+    let duration_secs = (duration_ms / 1000) as i32;
+
+    let explicit = v.get("contentWarning").and_then(|c| c.as_str()) == Some("explicit")
+        || album_val
+            .and_then(|a| a.get("contentWarning"))
+            .and_then(|c| c.as_str())
+            == Some("explicit")
+        || v.get("disclaimers")
+            .and_then(|d| d.as_array())
+            .map(|arr| arr.iter().any(|d| d.as_str() == Some("explicit")))
+            .unwrap_or(false);
+
+    let region = if contains_cyrillic(&title)
+        || contains_cyrillic(&artist)
+        || raw_genre.to_ascii_lowercase().starts_with("rus")
+    {
+        "RU"
+    } else {
+        "GLOBAL"
+    };
+
+    Some(Track {
+        key: make_track_key("yandex", &id),
+        title,
+        artist,
+        version: v
+            .get("version")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        duration_secs,
+        source: "yandex".to_string(),
+        source_id: id.clone(),
+        stream_url: String::new(),
+        artwork_url,
+        page_url: format!("https://music.yandex.ru/track/{}", id),
+        bitrate_kbps: 0,
+        codec: "mp3".to_string(),
+        lossless: false,
+        explicit,
+        cache_allowed: true,
+        local_path: None,
+        genre,
+        region: region.to_string(),
+        availability: "full".to_string(),
+        release_year,
+        album,
+        album_type,
+        label,
+        artist_id,
+        album_id,
+        waveform_48: Vec::new(),
+        waveform_76: Vec::new(),
+        loudness_gain: 1.0,
+        liked: false,
+        disliked: false,
+        cached: false,
+    })
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let mut h = Sha256::new();
+        h.update(key);
+        let digest = h.finalize();
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_key = [0u8; 64];
+    let mut outer_key = [0u8; 64];
+    for i in 0..64 {
+        inner_key[i] = key_block[i] ^ 0x36;
+        outer_key[i] = key_block[i] ^ 0x5c;
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_key);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(outer_key);
+    outer.update(inner_digest);
+    let outer_digest = outer.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer_digest);
+    out
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_basic() {
+        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn hmac_sha256_rfc4231_case2() {
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        let hex: String = mac.iter().map(|b| format!("{:02x}", b)).collect();
+        assert_eq!(
+            hex,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test]
+    fn cover_and_genre_mapping() {
+        assert_eq!(
+            normalize_cover_uri("avatars.yandex.net/get-music-content/1/2/%%", "400x400"),
+            "https://avatars.yandex.net/get-music-content/1/2/400x400"
+        );
+        assert_eq!(
+            normalize_cover_uri("t2.genius.com/unsafe/%%/https%3A%2F%2Fimg", "400x400"),
+            "https://t2.genius.com/unsafe/400x400/https%3A%2F%2Fimg"
+        );
+        assert_eq!(map_genre_tag("rusrap"), "Рэп");
+        assert_eq!(map_genre_tag("phonkgenre"), "Фонк");
+        assert_eq!(map_genre_tag("ambientgenre"), "Эмбиент");
+        assert_eq!(map_codec_ext("flac-mp4"), "m4a");
+        assert_eq!(map_codec_ext("aac-mp4"), "m4a");
+        assert_eq!(map_codec_ext("mp3"), "mp3");
+    }
+
+    #[test]
+    fn parse_track_maps_yandex_fields() {        let v = serde_json::json!({
+            "id": 131761737,
+            "title": "Тестовый трек",
+            "durationMs": 139480,
+            "contentWarning": "explicit",
+            "artists": [{"id": 21674411, "name": "Артист"}],
+            "albums": [{
+                "id": 33538421,
+                "title": "Релиз",
+                "type": "album",
+                "year": 2024,
+                "genre": "rusrap",
+                "coverUri": "avatars.yandex.net/x/%%",
+                "trackCount": 8,
+                "labels": [{"name": "Label"}]
+            }]
+        });
+        let t = parse_track(&v).expect("track parsed");
+        assert_eq!(t.source, "yandex");
+        assert_eq!(t.source_id, "131761737");
+        assert_eq!(t.key, make_track_key("yandex", "131761737"));
+        assert_eq!(t.title, "Тестовый трек");
+        assert_eq!(t.artist, "Артист");
+        assert_eq!(t.artist_id, "21674411");
+        assert_eq!(t.album, "Релиз");
+        assert_eq!(t.album_id, "33538421");
+        assert_eq!(t.album_type, "Альбом");
+        assert_eq!(t.genre, "Рэп");
+        assert_eq!(t.duration_secs, 139);
+        assert_eq!(t.release_year, 2024);
+        assert_eq!(t.label, "Label");
+        assert_eq!(t.region, "RU");
+        assert!(t.explicit);
+        assert!(t.artwork_url.starts_with("https://"));
+        assert!(t.artwork_url.ends_with("/400x400"));
+        assert!(t.stream_url.is_empty());
+    }
+
+    #[test]
+    fn parses_modern_and_classic_playlist_urls() {
+        assert_eq!(
+            parse_playlist_ref("https://music.yandex.ru/playlists/lk.b7322ceb-badc-47a3-b567-78c8b4c9de09"),
+            Some(PlaylistRef::Uuid("lk.b7322ceb-badc-47a3-b567-78c8b4c9de09".into()))
+        );
+        assert_eq!(
+            parse_playlist_ref("https://music.yandex.ru/playlists/lk.b7322ceb-badc-47a3-b567-78c8b4c9de09?utm_source=web"),
+            Some(PlaylistRef::Uuid("lk.b7322ceb-badc-47a3-b567-78c8b4c9de09".into()))
+        );
+        assert_eq!(
+            parse_playlist_ref("https://music.yandex.ru/users/testuser/playlists/1003"),
+            Some(PlaylistRef::UserKind {
+                owner: "testuser".into(),
+                kind: "1003".into(),
+            })
+        );
+        assert_eq!(parse_playlist_ref(""), None);
+    }
+
+    #[test]
+    fn parse_track_strips_yandex_ru_translation() {
+        let v = serde_json::json!({
+            "id": 999999,
+            "title": "BlastZone (ЗонаПоражения)",
+            "durationMs": 150000,
+            "artists": [{"id": 1, "name": "BONES"}],
+            "albums": []
+        });
+        let t = parse_track(&v).expect("parsed");
+        assert_eq!(t.title, "BlastZone");
+    }
+}
