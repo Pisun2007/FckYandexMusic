@@ -42,6 +42,7 @@ export { Theme, TrackItem, ArtistChip, ReleaseItem, WaveCategory, LyricLine, Tra
 
 export component MainWindow inherits Window {
     title: "FckYandex";
+    icon: @image-url("../assets/FckYandex_icon.png");
     preferred-width: 1280px;
     preferred-height: 780px;
     min-width: 1120px;
@@ -121,6 +122,8 @@ export component MainWindow inherits Window {
     in property <string> playlist-import-status: "";
     in-out property <bool> settings-token-focused: false;
     in-out property <bool> settings-playlist-focused: false;
+    in-out property <bool> search-input-focused: false;
+    in-out property <bool> artist-photo-open: false;
 
     in property <TrackItem> current-track;
     in property <bool> has-backdrop: false;
@@ -163,8 +166,11 @@ export component MainWindow inherits Window {
 
     in property <string> artist-view-name: "";
     in property <string> artist-view-genre: "";
+    in property <string> artist-view-listeners: "";
     in property <bool> artist-view-has-cover: false;
     in property <image> artist-view-cover;
+    in property <bool> artist-view-has-cover-hq: false;
+    in property <image> artist-view-cover-hq;
     in property <bool> artist-view-loading: false;
     in property <string> artist-view-error: "";
     in property <[TrackItem]> artist-view-tracks;
@@ -217,6 +223,7 @@ export component MainWindow inherits Window {
     callback copy-track-text(string);
     callback play-track(string);
     callback play-track-from-search(string);
+    callback open-artist-photo();
     callback open-artist(string, string);
     callback open-album(string, string, string);
     callback play-album();
@@ -336,6 +343,10 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if (ev.text == Key.Escape) {
+                if (root.artist-photo-open) {
+                    root.artist-photo-open = false;
+                    return accept;
+                }
                 if (root.track-menu-open) {
                     root.track-menu-open = false;
                     return accept;
@@ -644,6 +655,8 @@ export component MainWindow inherits Window {
                                     width: 100%;
                                     height: 100%;
                                     text <=> root.search-query;
+                                    property <bool> fi: self.has-focus;
+                                    changed fi => { root.search-input-focused = self.fi; }
                                     color: Theme.text-primary;
                                     selection-background-color: #f43f5e77;
                                     selection-foreground-color: #ffffff;
@@ -1330,7 +1343,7 @@ export component MainWindow inherits Window {
                                                     width: 100%; height: 100%;
                                                     mouse-cursor: pointer;
                                                     pointer-event(ev) => {
-                                                        if (ev.button == PointerEventButton.left && (ev.kind == PointerEventKind.down || self.pressed)) {
+                                                        if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
                                                             root.set-volume(max(0.0, min(1.0, self.mouse-x / max(1px, parent.width))));
                                                         }
                                                     }
@@ -1871,6 +1884,7 @@ export component MainWindow inherits Window {
                             width: 100%; height: 100%;
                             artist-name: root.artist-view-name;
                             artist-genre: root.artist-view-genre;
+                            artist-listeners: root.artist-view-listeners;
                             has-cover: root.artist-view-has-cover;
                             cover: root.artist-view-cover;
                             loading: root.artist-view-loading;
@@ -1879,6 +1893,10 @@ export component MainWindow inherits Window {
                             releases: root.artist-view-releases;
                             current-track-key: root.current-track.key;
                             go-back => { root.nav-back(); }
+                            open-photo => {
+                                root.open-artist-photo();
+                                root.artist-photo-open = true;
+                            }
                             play-track(k) => { root.play-catalog-track(k); }
                             like-track(k) => { root.toggle-like-track(k); }
                             dislike-track(k) => { root.dislike-track(k); }
@@ -2305,6 +2323,50 @@ export component MainWindow inherits Window {
                 }
                 copy-title => {
                     root.copy-track-text(root.track-info-item.artist + " — " + root.track-info-item.title);
+                }
+            }
+
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                z: 75;
+                opacity: root.artist-photo-open ? 1.0 : 0.0;
+                visible: self.opacity > 0.01;
+                background: #09070ce6;
+                animate opacity { duration: Theme.dur-overlay; easing: ease-out; }
+
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: pointer;
+                    clicked => { root.artist-photo-open = false; }
+                }
+
+                Rectangle {
+                    property <length> sz: max(260px, min(520px, min(parent.width - 96px, parent.height - 120px)));
+                    width: sz;
+                    height: sz;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 24px;
+                    clip: true;
+                    background: #17131d;
+                    border-width: 1px;
+                    border-color: Theme.border-image;
+
+                    if root.artist-view-has-cover-hq || root.artist-view-has-cover : Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.artist-view-has-cover-hq ? root.artist-view-cover-hq : root.artist-view-cover;
+                        image-fit: cover;
+                    }
+
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => { root.artist-photo-open = false; }
+                    }
                 }
             }
 

@@ -564,8 +564,23 @@ pub fn parse_playlist_json(raw: &str) -> Result<Vec<Track>, String> {
         .map_err(|e| format!("Не удалось прочитать треки: {e}"))?;
     let mut out = Vec::with_capacity(parsed.len());
     for mut t in parsed {
-        if t.key.trim().is_empty() || t.title.trim().is_empty() {
+        if t.title.trim().is_empty() {
             continue;
+        }
+        if !t.source.trim().is_empty() && !t.source_id.trim().is_empty() {
+            t.key = make_track_key(t.source.trim(), t.source_id.trim());
+        } else {
+            let trimmed_k = t.key.trim();
+            if trimmed_k.is_empty() {
+                continue;
+            }
+            if trimmed_k.len() > 96
+                || !trimmed_k
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                t.key = make_track_key("import", trimmed_k);
+            }
         }
         t.title = strip_ru_translation(&clean_display_title(&t.title));
         t.artist = clean_display_title(&t.artist);

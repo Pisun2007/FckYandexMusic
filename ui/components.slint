@@ -821,6 +821,10 @@ export component WaveformScrubber inherits Rectangle {
     in property <[float]> bars: [];
     callback seek(float);
 
+    property <bool> dragging: false;
+    property <float> drag-progress: 0.0;
+    property <float> display-progress: root.dragging ? root.drag-progress : root.progress;
+
     height: 54px;
     border-radius: 27px;
     background: Theme.surface-card;
@@ -842,7 +846,7 @@ export component WaveformScrubber inherits Rectangle {
 
         for val[i] in root.bars : Rectangle {
             property <float> ratio: i / max(1, root.bars.length - 1);
-            property <bool> played: ratio <= root.progress;
+            property <bool> played: ratio <= root.display-progress;
             property <float> h-frac: max(0.18, min(1.0, val));
 
             x: (parent.width - 2px) * ratio;
@@ -883,13 +887,25 @@ export component WaveformScrubber inherits Rectangle {
         height: 100%;
         mouse-cursor: pointer;
         pointer-event(ev) => {
-            if (ev.button == PointerEventButton.left && (ev.kind == PointerEventKind.down || self.pressed)) {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.dragging = true;
+                root.drag-progress = max(0.0, min(1.0, (self.mouse-x - 16px) / max(1px, root.width - 32px)));
+            } else if (ev.kind == PointerEventKind.up && root.dragging) {
+                root.dragging = false;
                 root.seek(max(0.0, min(1.0, (self.mouse-x - 16px) / max(1px, root.width - 32px))));
+            } else if (ev.kind == PointerEventKind.cancel) {
+                root.dragging = false;
             }
         }
         moved => {
-            if (self.pressed) {
-                root.seek(max(0.0, min(1.0, (self.mouse-x - 16px) / max(1px, root.width - 32px))));
+            if (root.dragging) {
+                root.drag-progress = max(0.0, min(1.0, (self.mouse-x - 16px) / max(1px, root.width - 32px)));
+            }
+        }
+        changed pressed => {
+            if (!self.pressed && root.dragging) {
+                root.dragging = false;
+                root.seek(root.drag-progress);
             }
         }
     }

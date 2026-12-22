@@ -31,7 +31,7 @@ pub struct SourceClient {
 impl SourceClient {
     pub fn new(token: Option<String>) -> Self {
         let http = Client::builder()
-            .user_agent("FckYandex/2.7.2 (Windows desktop player)")
+            .user_agent("FckYandex/3.1.1 (Windows desktop player)")
             .pool_max_idle_per_host(6)
             .pool_idle_timeout(Duration::from_secs(60))
             .timeout(Duration::from_secs(15))
@@ -39,7 +39,7 @@ impl SourceClient {
             .build()
             .expect("reqwest client init");
         let media = Client::builder()
-            .user_agent("FckYandex/2.7.2 (Windows desktop player)")
+            .user_agent("FckYandex/3.1.1 (Windows desktop player)")
             .pool_max_idle_per_host(4)
             .pool_idle_timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(10))
@@ -690,21 +690,59 @@ impl SourceClient {
             }
         }
         let bytes = bytes_opt?;
-        let img = image::load_from_memory(&bytes).ok()?;
-        let resized = img.resize_to_fill(512, 512, FilterType::Triangle);
-        let tmp = dest.with_extension(format!("jpg.{}.tmp", std::process::id()));
-        if resized.save_with_format(&tmp, image::ImageFormat::Jpeg).is_ok() {
-            let _ = fs::remove_file(&dest);
-            if fs::rename(&tmp, &dest).is_ok() {
-                Some(dest)
+        let dest_bg = dest.clone();
+        static COVER_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = COVER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        tokio::task::spawn_blocking(move || {
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(4096);
+            limits.max_image_height = Some(4096);
+            limits.max_alloc = Some(64 * 1024 * 1024);
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                .with_guessed_format()
+                .ok()?;
+            reader.limits(limits);
+            let img = reader.decode().ok()?;
+            let resized = img.resize_to_fill(512, 512, FilterType::Triangle);
+            let tmp = dest_bg.with_extension(format!("jpg.{}.{}.tmp", std::process::id(), seq));
+            if resized.save_with_format(&tmp, image::ImageFormat::Jpeg).is_ok() {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::ffi::OsStrExt;
+                    #[link(name = "kernel32")]
+                    unsafe extern "system" {
+                        fn MoveFileExW(
+                            lp_existing_file_name: *const u16,
+                            lp_new_file_name: *const u16,
+                            dw_flags: u32,
+                        ) -> i32;
+                    }
+                    let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                    let dst_w: Vec<u16> = dest_bg.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0x1 | 0x8) != 0 };
+                    if ok {
+                        return Some(dest_bg);
+                    }
+                    let _ = fs::remove_file(&tmp);
+                    None
+                }
+                #[cfg(not(windows))]
+                {
+                    if fs::rename(&tmp, &dest_bg).is_ok() {
+                        Some(dest_bg)
+                    } else {
+                        let _ = fs::remove_file(&tmp);
+                        None
+                    }
+                }
             } else {
                 let _ = fs::remove_file(&tmp);
                 None
             }
-        } else {
-            let _ = fs::remove_file(&tmp);
-            None
-        }
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 

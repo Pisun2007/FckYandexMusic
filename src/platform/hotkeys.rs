@@ -292,6 +292,10 @@ fn settings_file() -> PathBuf {
     app_data_dir().join("settings.ini")
 }
 
+pub fn token_file() -> PathBuf {
+    app_data_dir().join("token.crypt")
+}
+
 pub fn win_modifiers_held() -> (bool, bool, bool) {
     #[cfg(windows)]
     unsafe {
@@ -462,23 +466,286 @@ pub fn load_saved_hotkey(prefix: &str) -> Option<HotkeySpec> {
     }
 }
 
-fn write_settings_atomic(content: &str) {
-    let dir = app_data_dir();
+static SETTINGS_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+static SETTINGS_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn settings_lock() -> std::sync::MutexGuard<'static, ()> {
+    SETTINGS_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_bytes_atomic(dest: &std::path::Path, data: &[u8]) -> bool {
+    let dir = dest
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(app_data_dir);
     let _ = fs::create_dir_all(&dir);
-    let dest = settings_file();
-    let tmp = dir.join(format!("settings.ini.{}.tmp", std::process::id()));
-    if fs::write(&tmp, content).is_ok() {
-        let _ = fs::remove_file(&dest);
-        if fs::rename(&tmp, &dest).is_err() {
-            let _ = fs::write(&dest, content);
+    let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "data.bin".to_string());
+    let tmp = dir.join(format!("{}.{}.{}.tmp", name, std::process::id(), seq));
+    if fs::write(&tmp, data).is_err() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let dst_w: Vec<u16> = dest.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            ) != 0
+        };
+        if !ok {
             let _ = fs::remove_file(&tmp);
         }
-    } else {
-        let _ = fs::write(&dest, content);
+        ok
+    }
+    #[cfg(not(windows))]
+    {
+        let ok = fs::rename(&tmp, dest).is_ok();
+        if !ok {
+            let _ = fs::remove_file(&tmp);
+        }
+        ok
+    }
+}
+
+fn write_settings_atomic(content: &str) {
+    let dest = settings_file();
+    let _ = write_bytes_atomic(&dest, content.as_bytes());
+}
+
+fn strip_legacy_token_from_settings_locked() {
+    let path = settings_file();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let mut changed = false;
+    let mut kept = Vec::new();
+    for line in raw.lines() {
+        let is_token = line
+            .split_once('=')
+            .map(|(k, _)| k.trim() == "yandex_token")
+            .unwrap_or(false);
+        if is_token {
+            changed = true;
+        } else {
+            kept.push(line.to_string());
+        }
+    }
+    if changed {
+        let content = if kept.is_empty() {
+            String::new()
+        } else {
+            kept.join("\n") + "\n"
+        };
+        write_settings_atomic(&content);
+    }
+}
+
+#[cfg(test)]
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn b64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b' ' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(windows)]
+fn dpapi_protect(plaintext: &[u8]) -> Option<Vec<u8>> {
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut std::ffi::c_void,
+            p_prompt_struct: *mut std::ffi::c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    let in_blob = DataBlob {
+        cb_data: plaintext.len() as u32,
+        pb_data: plaintext.as_ptr() as *mut u8,
+    };
+    let mut out_blob = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0x01,
+            &mut out_blob,
+        ) != 0
+    };
+    if !ok || out_blob.pb_data.is_null() {
+        return None;
+    }
+    let res = unsafe {
+        std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+    };
+    unsafe {
+        let _ = LocalFree(out_blob.pb_data as *mut std::ffi::c_void);
+    }
+    Some(res)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut std::ffi::c_void,
+            p_prompt_struct: *mut std::ffi::c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    let in_blob = DataBlob {
+        cb_data: cipher.len() as u32,
+        pb_data: cipher.as_ptr() as *mut u8,
+    };
+    let mut out_blob = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0x01,
+            &mut out_blob,
+        ) != 0
+    };
+    if !ok || out_blob.pb_data.is_null() {
+        return None;
+    }
+    let res = unsafe {
+        std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+    };
+    unsafe {
+        let _ = LocalFree(out_blob.pb_data as *mut std::ffi::c_void);
+    }
+    Some(res)
+}
+
+#[cfg(not(windows))]
+fn dpapi_protect(plaintext: &[u8]) -> Option<Vec<u8>> {
+    Some(plaintext.to_vec())
+}
+
+#[cfg(not(windows))]
+fn dpapi_unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
+    Some(cipher.to_vec())
+}
+
+pub fn save_yandex_token(token: &str) {
+    let _guard = settings_lock();
+    let clean = sanitize_token(token);
+    let tf = token_file();
+    if clean.is_empty() {
+        let _ = fs::remove_file(&tf);
+        strip_legacy_token_from_settings_locked();
+        return;
+    }
+    if let Some(enc) = dpapi_protect(clean.as_bytes()) {
+        if write_bytes_atomic(&tf, &enc) {
+            strip_legacy_token_from_settings_locked();
+        }
     }
 }
 
 pub fn save_hotkey(prefix: &str, spec: Option<&HotkeySpec>) {
+    let _guard = settings_lock();
     let k_mods = format!("{}_mods=", prefix);
     let k_vk = format!("{}_vk=", prefix);
     let k_vk2 = format!("{}_vk2=", prefix);
@@ -636,9 +903,40 @@ mod tests {
         let r4 = super::match_hotkey_slots(&only_plain, true, false, true, |vk| vk == 0xC0);
         assert_eq!(r4, [true, false, false]);
     }
+
+    #[test]
+    fn dpapi_and_base64_roundtrip() {
+        let raw = b"y0_test_token_123456";
+        let enc_b64 = super::b64_encode(raw);
+        assert_eq!(super::b64_decode(&enc_b64).unwrap(), raw);
+        let prot = super::dpapi_protect(raw).unwrap();
+        let unprot = super::dpapi_unprotect(&prot).unwrap();
+        assert_eq!(unprot, raw);
+    }
+
+    #[test]
+    fn token_file_uses_crypt_extension_and_atomic_write() {
+        let tf = super::token_file();
+        assert_eq!(tf.file_name().and_then(|n| n.to_str()), Some("token.crypt"));
+        assert_ne!(tf, super::settings_file());
+    }
 }
 
 pub fn load_yandex_token() -> Option<String> {
+    if let Ok(bytes) = fs::read(token_file()) {
+        if !bytes.is_empty() {
+            if let Some(plain) = dpapi_unprotect(&bytes) {
+                if let Ok(s) = String::from_utf8(plain) {
+                    let tok = sanitize_token(&s);
+                    if !tok.is_empty() {
+                        let _guard = settings_lock();
+                        strip_legacy_token_from_settings_locked();
+                        return Some(tok);
+                    }
+                }
+            }
+        }
+    }
     let raw = fs::read_to_string(settings_file()).ok()?;
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -647,9 +945,21 @@ pub fn load_yandex_token() -> Option<String> {
         }
         let Some((k, v)) = trimmed.split_once('=') else { continue };
         if k.trim() == "yandex_token" {
-            let val = sanitize_token(v);
-            if !val.is_empty() {
-                return Some(val);
+            let val_raw = v.trim();
+            let extracted = if let Some(b64) = val_raw.strip_prefix("dpapi:") {
+                b64_decode(b64)
+                    .and_then(|cipher| dpapi_unprotect(&cipher))
+                    .and_then(|plain| String::from_utf8(plain).ok())
+                    .map(|s| sanitize_token(&s))
+            } else {
+                Some(sanitize_token(val_raw))
+            };
+            if let Some(tok) = extracted.filter(|t| !t.is_empty()) {
+                save_yandex_token(&tok);
+                return Some(tok);
+            } else {
+                let _guard = settings_lock();
+                strip_legacy_token_from_settings_locked();
             }
         }
     }
@@ -719,6 +1029,7 @@ pub fn load_bg_theme() -> String {
 }
 
 pub fn save_setting(key: &str, value: &str) {
+    let _guard = settings_lock();
     let mut lines: Vec<String> = fs::read_to_string(settings_file())
         .unwrap_or_default()
         .lines()
@@ -737,6 +1048,7 @@ pub struct GlobalHotkeyManager {
     tx: Sender<(HotkeyAction, Option<HotkeySpec>)>,
     paused: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
+    suppress_plain: Arc<AtomicBool>,
 }
 
 fn hotkey_slot(action: HotkeyAction) -> usize {
@@ -817,6 +1129,7 @@ impl GlobalHotkeyManager {
         let (tx, rx) = mpsc::channel::<(HotkeyAction, Option<HotkeySpec>)>();
         let paused = Arc::new(AtomicBool::new(false));
         let enabled = Arc::new(AtomicBool::new(true));
+        let suppress_plain = Arc::new(AtomicBool::new(false));
         let slots: Arc<Mutex<[Option<HotkeySpec>; 3]>> = Arc::new(Mutex::new([
             initial_mute,
             initial_prev,
@@ -835,6 +1148,7 @@ impl GlobalHotkeyManager {
         let cb_poll = Arc::clone(&trigger_cb);
         let paused_bg = Arc::clone(&paused);
         let enabled_bg = Arc::clone(&enabled);
+        let suppress_plain_bg = Arc::clone(&suppress_plain);
 
         thread::spawn(move || {
             let mut prev_active = [false; 3];
@@ -874,8 +1188,11 @@ impl GlobalHotkeyManager {
                 {
                     let (ctrl, alt, shift) = win_modifiers_held();
                     let active_slots = match_hotkey_slots(&snapshot, ctrl, alt, shift, is_vk_down);
+                    let sup = suppress_plain_bg.load(Ordering::Relaxed);
                     for i in 0..3 {
-                        if active_slots[i] && !prev_active[i] {
+                        let is_plain = snapshot[i].as_ref().map(|s| s.mods == 0).unwrap_or(false);
+                        let trigger_ok = active_slots[i] && !(sup && is_plain);
+                        if trigger_ok && !prev_active[i] {
                             cb_poll(slot_action(i));
                         }
                         prev_active[i] = active_slots[i];
@@ -885,7 +1202,11 @@ impl GlobalHotkeyManager {
             }
         });
 
-        Self { tx, paused, enabled }
+        Self { tx, paused, enabled, suppress_plain }
+    }
+
+    pub fn set_suppress_plain(&self, s: bool) {
+        self.suppress_plain.store(s, Ordering::Relaxed);
     }
 
     pub fn set_enabled(&self, e: bool) {

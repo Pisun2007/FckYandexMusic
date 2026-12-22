@@ -27,6 +27,7 @@ impl Database {
             let _ = fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let db = Self { conn };
@@ -364,16 +365,17 @@ impl Database {
         origin: i32,
         bump_weight: bool,
     ) -> rusqlite::Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT OR REPLACE INTO likes (track_key, liked_at, sort_order, origin) VALUES (?1, ?2, ?3, ?4)",
             params![key, now_unix(), sort_order, origin],
         )?;
-        self.conn.execute("DELETE FROM dislikes WHERE track_key = ?1", params![key])?;
+        tx.execute("DELETE FROM dislikes WHERE track_key = ?1", params![key])?;
         if bump_weight {
             self.bump_artist_weight(artist, 2.5)?;
             self.bump_genre_weight(genre, 1.0)?;
         }
-        Ok(())
+        tx.commit()
     }
 
     pub fn set_like(&self, key: &str, artist: &str, genre: &str, liked: bool) -> rusqlite::Result<()> {
@@ -381,26 +383,29 @@ impl Database {
             let order = self.next_like_order();
             self.set_like_ordered(key, artist, genre, order, 0, true)?;
         } else {
-            self.conn.execute("DELETE FROM likes WHERE track_key = ?1", params![key])?;
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM likes WHERE track_key = ?1", params![key])?;
             self.bump_artist_weight(artist, -1.0)?;
+            tx.commit()?;
         }
         Ok(())
     }
 
     pub fn set_dislike(&self, key: &str, artist: &str, genre: &str, disliked: bool) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
         if disliked {
-            self.conn.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO dislikes (track_key, disliked_at) VALUES (?1, ?2)",
                 params![key, now_unix()],
             )?;
-            self.conn.execute("DELETE FROM likes WHERE track_key = ?1", params![key])?;
+            tx.execute("DELETE FROM likes WHERE track_key = ?1", params![key])?;
             self.bump_artist_weight(artist, -4.0)?;
             self.bump_genre_weight(genre, -1.5)?;
         } else {
-            self.conn.execute("DELETE FROM dislikes WHERE track_key = ?1", params![key])?;
+            tx.execute("DELETE FROM dislikes WHERE track_key = ?1", params![key])?;
             self.bump_artist_weight(artist, 2.0)?;
         }
-        Ok(())
+        tx.commit()
     }
 
     pub fn bump_artist_weight(&self, artist: &str, delta: f32) -> rusqlite::Result<()> {
@@ -816,13 +821,14 @@ impl Database {
         if norm.is_empty() {
             return Ok(());
         }
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT OR REPLACE INTO blocked_artists (artist_norm, artist_name, blocked_at)
              VALUES (?1, ?2, ?3)",
             params![norm, artist_name.trim(), now_unix()],
         )?;
         self.bump_artist_weight(&norm, -50.0)?;
-        Ok(())
+        tx.commit()
     }
 
     pub fn unblock_artist(&self, artist_name: &str) -> rusqlite::Result<()> {
@@ -844,6 +850,49 @@ impl Database {
         Ok(())
     }
 
+    pub fn delete_missing_local_tracks_in_roots(
+        &self,
+        valid_keys: &HashSet<String>,
+        accessible_roots: &[std::path::PathBuf],
+    ) {
+        if accessible_roots.is_empty() {
+            return;
+        }
+        let stale: Vec<String> = {
+            let Ok(mut stmt) = self
+                .conn
+                .prepare("SELECT key, local_path FROM tracks WHERE local_path IS NOT NULL")
+            else {
+                return;
+            };
+            let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) else {
+                return;
+            };
+            rows.flatten()
+                .filter(|(k, lp)| {
+                    if valid_keys.contains(k) {
+                        return false;
+                    }
+                    let p = Path::new(lp);
+                    accessible_roots.iter().any(|root| p.starts_with(root))
+                })
+                .map(|(k, _)| k)
+                .collect()
+        };
+        if stale.is_empty() {
+            return;
+        }
+        if let Ok(tx) = self.conn.unchecked_transaction() {
+            for k in stale {
+                let _ = tx.execute("DELETE FROM tracks WHERE key = ?1", params![k]);
+            }
+            let _ = tx.commit();
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn delete_missing_local_tracks(&self, valid_keys: &HashSet<String>) {
         if let Ok(mut stmt) = self
             .conn
@@ -854,10 +903,11 @@ impl Database {
                     .flatten()
                     .filter(|k| !valid_keys.contains(k))
                     .collect();
-                for k in stale {
-                    let _ = self
-                        .conn
-                        .execute("DELETE FROM tracks WHERE key = ?1", params![k]);
+                if let Ok(tx) = self.conn.unchecked_transaction() {
+                    for k in stale {
+                        let _ = tx.execute("DELETE FROM tracks WHERE key = ?1", params![k]);
+                    }
+                    let _ = tx.commit();
                 }
             }
         }

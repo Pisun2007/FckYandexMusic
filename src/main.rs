@@ -33,10 +33,13 @@ use db::Database;
 use hotkeys::{
     app_data_dir, load_bg_theme, load_cache_enabled, load_cache_limit_gb, load_fck_enabled,
     load_hotkeys_enabled, load_saved_hotkey, load_yandex_token, sanitize_token, save_hotkey,
-    save_setting, spec_from_slint_key, win_modifiers_held, GlobalHotkeyManager, HotkeyAction,
-    HotkeyRecordEvent, HotkeyRecorder,
+    save_setting, save_yandex_token, spec_from_slint_key, win_modifiers_held, GlobalHotkeyManager,
+    HotkeyAction, HotkeyRecordEvent, HotkeyRecorder,
 };
-use local::{default_music_folder, ensure_default_music_folder, read_local_lyrics, scan_local_folders};
+use local::{
+    default_music_folder, ensure_default_music_folder, read_local_lyrics, scan_local_folders_checked,
+    LocalScanResult,
+};
 use lyrics::fetch_lyrics;
 use media::{MediaSession, OsMediaAction};
 use models::{
@@ -131,6 +134,7 @@ fn read_text_from_clipboard() -> Option<String> {
     unsafe extern "system" {
         fn GlobalLock(h_mem: isize) -> *mut u16;
         fn GlobalUnlock(h_mem: isize) -> i32;
+        fn GlobalSize(h_mem: isize) -> usize;
     }
     unsafe {
         if OpenClipboard(0) == 0 {
@@ -141,13 +145,18 @@ fn read_text_from_clipboard() -> Option<String> {
             let _ = CloseClipboard();
             return None;
         }
+        let max_u16 = (GlobalSize(h_mem) / 2).min(16_384);
+        if max_u16 == 0 {
+            let _ = CloseClipboard();
+            return None;
+        }
         let ptr = GlobalLock(h_mem);
         if ptr.is_null() {
             let _ = CloseClipboard();
             return None;
         }
         let mut len = 0usize;
-        while *ptr.add(len) != 0 && len < 16_384 {
+        while len < max_u16 && *ptr.add(len) != 0 {
             len += 1;
         }
         let slice = std::slice::from_raw_parts(ptr, len);
@@ -165,73 +174,61 @@ fn read_text_from_clipboard() -> Option<String> {
 }
 
 #[cfg(windows)]
-fn apply_hwnd_icons(hwnd_ptr: *mut std::ffi::c_void, rgba: &[u8], w: u32, h: u32) {
+fn apply_hwnd_icons(hwnd_ptr: *mut std::ffi::c_void, _rgba: &[u8], _w: u32, _h: u32) -> bool {
     const WM_SETICON: u32 = 0x0080;
     const ICON_SMALL: usize = 0;
     const ICON_BIG: usize = 1;
-    #[repr(C)]
-    struct ICONINFO {
-        f_icon: i32,
-        x_hotspot: u32,
-        y_hotspot: u32,
-        hbm_mask: isize,
-        hbm_color: isize,
+    const IMAGE_ICON: u32 = 1;
+    const LR_SHARED: u32 = 0x8000;
+    const GCLP_HICON: i32 = -14;
+    const GCLP_HICONSM: i32 = -34;
+    const SM_CXICON: i32 = 11;
+    const SM_CYICON: i32 = 12;
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
     }
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn CreateIconIndirect(piconinfo: *const ICONINFO) -> isize;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn LoadImageW(
+            h_inst: isize,
+            name: usize,
+            img_type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> isize;
         fn SendMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
         fn SetClassLongPtrW(h_wnd: isize, n_index: i32, dw_new_long: isize) -> isize;
     }
-    const GCLP_HICON: i32 = -14;
-    const GCLP_HICONSM: i32 = -34;
-    #[link(name = "gdi32")]
-    unsafe extern "system" {
-        fn CreateBitmap(n_width: i32, n_height: i32, n_planes: u32, n_bit_count: u32, lp_bits: *const u8) -> isize;
-        fn DeleteObject(ho: isize) -> i32;
-    }
-    if rgba.len() != (w as usize) * (h as usize) * 4 {
-        return;
-    }
-    let mut bgra = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
-        bgra.push(px[2]);
-        bgra.push(px[1]);
-        bgra.push(px[0]);
-        bgra.push(px[3]);
-    }
-    let mask_bytes = vec![0u8; ((w as usize + 15) / 16) * 2 * (h as usize)];
     unsafe {
-        let hbm_color = CreateBitmap(w as i32, h as i32, 1, 32, bgra.as_ptr());
-        let hbm_mask = CreateBitmap(w as i32, h as i32, 1, 1, mask_bytes.as_ptr());
-        if hbm_color != 0 && hbm_mask != 0 {
-            let info = ICONINFO {
-                f_icon: 1,
-                x_hotspot: 0,
-                y_hotspot: 0,
-                hbm_mask,
-                hbm_color,
-            };
-            let hicon = CreateIconIndirect(&info);
-            if hicon != 0 {
-                let hwnd = hwnd_ptr as isize;
-                let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon);
-                let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon);
-                let _ = SetClassLongPtrW(hwnd, GCLP_HICON, hicon);
-                let _ = SetClassLongPtrW(hwnd, GCLP_HICONSM, hicon);
-            }
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let big_cx = GetSystemMetrics(SM_CXICON).max(32);
+        let big_cy = GetSystemMetrics(SM_CYICON).max(32);
+        let sm_cx = GetSystemMetrics(SM_CXSMICON).max(16);
+        let sm_cy = GetSystemMetrics(SM_CYSMICON).max(16);
+        let hbig = LoadImageW(hinst, 1, IMAGE_ICON, big_cx, big_cy, LR_SHARED);
+        let hsmall = LoadImageW(hinst, 1, IMAGE_ICON, sm_cx, sm_cy, LR_SHARED);
+        let hwnd = hwnd_ptr as isize;
+        if hbig != 0 {
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, hbig);
+            let _ = SetClassLongPtrW(hwnd, GCLP_HICON, hbig);
         }
-        if hbm_color != 0 {
-            let _ = DeleteObject(hbm_color);
+        if hsmall != 0 {
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hsmall);
+            let _ = SetClassLongPtrW(hwnd, GCLP_HICONSM, hsmall);
         }
-        if hbm_mask != 0 {
-            let _ = DeleteObject(hbm_mask);
-        }
+        hbig != 0 || hsmall != 0
     }
 }
 
 #[cfg(not(windows))]
-fn apply_hwnd_icons(_hwnd_ptr: *mut std::ffi::c_void, _rgba: &[u8], _w: u32, _h: u32) {}
+fn apply_hwnd_icons(_hwnd_ptr: *mut std::ffi::c_void, _rgba: &[u8], _w: u32, _h: u32) -> bool {
+    true
+}
 
 #[cfg(windows)]
 fn apply_window_corners(hwnd_ptr: *mut std::ffi::c_void, maximized: bool) {
@@ -915,6 +912,7 @@ struct AppState {
     fck_mirror_tried_for_current: bool,
     fck_failed_for_current: bool,
     mp3_fallback_tried_for_current: bool,
+    pending_fallback_seek_ms: Option<u64>,
     audio: AudioEngine,
     images: ImageCache,
     tracks: HashMap<String, Track>,
@@ -937,6 +935,7 @@ struct AppState {
     preview_lyrics_loading: bool,
     preview_lyrics_status: String,
     preview_lyrics_gen: Arc<AtomicU64>,
+    last_karaoke_active_idx: std::cell::Cell<Option<usize>>,
     active_stream_buf: Option<Arc<StreamBuffer>>,
     prefetched_key: Option<String>,
     search_gen: Arc<AtomicU64>,
@@ -1410,13 +1409,51 @@ impl AppState {
     fn sync_lyrics_models(&self, ui: &MainWindow, update_plain: bool) {
         let now_ms = self.audio.position_ms().saturating_add(60);
         let mut out_active_idx = 0i32;
-        let (synced, home_synced) = if self.current_lyrics.has_synced {
-            let mut active_idx = 0usize;
-            for (i, entry) in self.current_lyrics.lines.iter().enumerate() {
-                if now_ms >= entry.start_ms {
-                    active_idx = i;
-                }
+        if !update_plain && self.current_lyrics.has_synced {
+            let lines = &self.current_lyrics.lines;
+            if lines.is_empty() {
+                return;
             }
+            let active_idx = lines
+                .partition_point(|e| e.start_ms <= now_ms)
+                .saturating_sub(1);
+            out_active_idx = active_idx as i32;
+            let model_len = slint::Model::row_count(self.lyrics_model.as_ref());
+            if model_len == lines.len() && self.last_karaoke_active_idx.get() == Some(active_idx) {
+                let fill = lines[active_idx].fill_at(now_ms);
+                if let Some(mut old) = slint::Model::row_data(self.lyrics_model.as_ref(), active_idx) {
+                    if (old.fill - fill).abs() > 0.002 || old.state != 0 {
+                        old.state = 0;
+                        old.fill = fill;
+                        slint::Model::set_row_data(self.lyrics_model.as_ref(), active_idx, old);
+                    }
+                }
+                let total = lines.len();
+                let win_start = active_idx.saturating_sub(4);
+                let win_end = (win_start + 9).min(total);
+                let win_start = win_end.saturating_sub(9);
+                let home_idx = active_idx - win_start;
+                if let Some(mut old_h) = slint::Model::row_data(self.home_lyrics_model.as_ref(), home_idx) {
+                    if (old_h.fill - fill).abs() > 0.002 || old_h.state != 0 {
+                        old_h.state = 0;
+                        old_h.fill = fill;
+                        slint::Model::set_row_data(self.home_lyrics_model.as_ref(), home_idx, old_h);
+                    }
+                }
+                ui.set_active_lyric_index(out_active_idx);
+                if self.preview_lyrics_track_key.is_none() {
+                    ui.set_fs_active_lyric_index(out_active_idx);
+                }
+                return;
+            }
+        }
+        let (synced, home_synced) = if self.current_lyrics.has_synced {
+            let active_idx = self
+                .current_lyrics
+                .lines
+                .partition_point(|e| e.start_ms <= now_ms)
+                .saturating_sub(1);
+            self.last_karaoke_active_idx.set(Some(active_idx));
             out_active_idx = active_idx as i32;
             let all: Vec<LyricLine> = self
                 .current_lyrics
@@ -1455,6 +1492,7 @@ impl AppState {
             let home_win = all[win_start..win_end].to_vec();
             (all, home_win)
         } else {
+            self.last_karaoke_active_idx.set(None);
             (Vec::new(), Vec::new())
         };
 
@@ -1809,9 +1847,19 @@ impl AppState {
 
         ui.set_artist_view_name(SharedString::from(self.artist_page.name.as_str()));
         ui.set_artist_view_genre(SharedString::from(self.artist_page.genre.as_str()));
+        ui.set_artist_view_listeners(SharedString::from(format_monthly_listeners(
+            self.artist_page.monthly_listeners,
+        )));
         ui.set_artist_view_loading(self.artist_loading);
         ui.set_artist_view_error(SharedString::from(self.artist_error.as_str()));
         let art_ck = format!("art_{}", self.artist_page.artist_id);
+        let art_hq_ck = format!("art_hq_{}", self.artist_page.artist_id);
+        if let Some((cov_hq, _, _)) = self.images.get(&art_hq_ck) {
+            ui.set_artist_view_has_cover_hq(true);
+            ui.set_artist_view_cover_hq(cov_hq.clone());
+        } else {
+            ui.set_artist_view_has_cover_hq(false);
+        }
         if let Some((cov, _, _)) = self.images.get(&art_ck) {
             ui.set_artist_view_has_cover(true);
             ui.set_artist_view_cover(cov.clone());
@@ -2327,7 +2375,7 @@ thread_local! {
     static SEARCH_RESULTS: RefCell<Vec<(u64, String, Result<Vec<Track>, String>)>> = RefCell::new(Vec::new());
     static LYRICS_RESULTS: RefCell<Vec<(u64, String, Result<Option<LyricsPayload>, String>)>> = RefCell::new(Vec::new());
     static PREVIEW_LYRICS_RESULTS: RefCell<Vec<(u64, String, Result<Option<LyricsPayload>, String>)>> = RefCell::new(Vec::new());
-    static LOCAL_SCAN_RESULTS: RefCell<Option<Vec<Track>>> = RefCell::new(None);
+    static LOCAL_SCAN_RESULTS: RefCell<Option<LocalScanResult>> = RefCell::new(None);
     static ARTIST_RESULTS: RefCell<Vec<(u64, Result<ArtistPageData, String>)>> = RefCell::new(Vec::new());
     static ALBUM_RESULTS: RefCell<Vec<(u64, Result<AlbumPageData, String>)>> = RefCell::new(Vec::new());
     static FCK_RESULTS: RefCell<Vec<(u64, Result<(), String>)>> = RefCell::new(Vec::new());
@@ -2473,6 +2521,7 @@ fn start_playing_track(
         s.fck_mirror_tried_for_current = false;
         s.fck_failed_for_current = false;
         s.mp3_fallback_tried_for_current = false;
+        s.pending_fallback_seek_ms = None;
         s.last_elapsed_secs_before_switch = prev_elapsed;
         s.mark_wave_played(&tr.key);
         s.db.record_play(&tr.key, 0, false, from_search);
@@ -2713,8 +2762,24 @@ mod futures_stream_helper {
                 let save_bytes = all_bytes;
                 let _ = tokio::task::spawn_blocking(move || {
                     if fs::write(&tmp, save_bytes.as_slice()).is_ok() {
-                        let _ = fs::remove_file(&final_p);
-                        if fs::rename(&tmp, &final_p).is_ok() {
+                        #[cfg(windows)]
+                        let moved = {
+                            use std::os::windows::ffi::OsStrExt;
+                            #[link(name = "kernel32")]
+                            unsafe extern "system" {
+                                fn MoveFileExW(
+                                    lp_existing_file_name: *const u16,
+                                    lp_new_file_name: *const u16,
+                                    dw_flags: u32,
+                                ) -> i32;
+                            }
+                            let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                            let dst_w: Vec<u16> = final_p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                            unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0x1 | 0x8) != 0 }
+                        };
+                        #[cfg(not(windows))]
+                        let moved = fs::rename(&tmp, &final_p).is_ok();
+                        if moved {
                             let _ = slint::invoke_from_event_loop(move || {
                                 CACHE_COMMITS.with(|cc| {
                                     cc.borrow_mut().push((track_key, final_p));
@@ -3050,10 +3115,10 @@ fn trigger_local_scan(st: &Rc<RefCell<AppState>>) {
     };
     folders.retain(|p| p.exists());
     rt.spawn_blocking(move || {
-        let tracks = scan_local_folders(&folders, &cache);
+        let scan = scan_local_folders_checked(&folders, &cache);
         let _ = slint::invoke_from_event_loop(move || {
             LOCAL_SCAN_RESULTS.with(|lr| {
-                *lr.borrow_mut() = Some(tracks);
+                *lr.borrow_mut() = Some(scan);
             });
         });
     });
@@ -3081,6 +3146,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let saved_bg_theme = load_bg_theme();
     cache.set_limit_gb(saved_cache_limit_gb);
     cache.set_enabled(saved_cache_enabled);
+    cache.reconcile_audio_cache(&db);
     let yandex_token = load_yandex_token().unwrap_or_default();
     let fck_enabled = load_fck_enabled();
     let sources = SourceClient::new(if yandex_token.is_empty() {
@@ -3197,6 +3263,7 @@ fn main() -> Result<(), slint::PlatformError> {
         fck_mirror_tried_for_current: false,
         fck_failed_for_current: false,
         mp3_fallback_tried_for_current: false,
+        pending_fallback_seek_ms: None,
         audio,
         images: ImageCache::new(),
         tracks: tracks_map,
@@ -3219,6 +3286,7 @@ fn main() -> Result<(), slint::PlatformError> {
         preview_lyrics_loading: false,
         preview_lyrics_status: String::new(),
         preview_lyrics_gen: Arc::new(AtomicU64::new(0)),
+        last_karaoke_active_idx: std::cell::Cell::new(None),
         active_stream_buf: None,
         prefetched_key: None,
         search_gen: Arc::new(AtomicU64::new(0)),
@@ -3475,6 +3543,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let search_debounce = Rc::new(Timer::default());
 
     let last_win_geom: Rc<RefCell<(u32, u32, bool)>> = Rc::new(RefCell::new((0, 0, false)));
+    let window_icons_applied = Rc::new(std::cell::Cell::new(false));
+    let media_attached = Rc::new(std::cell::Cell::new(false));
     let pump_timer = Timer::default();
     {
         let st = Rc::clone(&state);
@@ -3487,29 +3557,73 @@ fn main() -> Result<(), slint::PlatformError> {
         let tof_pump = Rc::clone(&tray_open_flag);
         let toa_pump = Rc::clone(&tray_opened_at);
         let lwg = Rc::clone(&last_win_geom);
+        let wia = Rc::clone(&window_icons_applied);
+        let mat = Rc::clone(&media_attached);
         let si_pump = Rc::clone(&single_instance);
+        let hk_pump = Rc::clone(&hotkey_mgr);
         pump_timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
             let Some(w) = ui_w.upgrade() else { return };
+            let typing = w.get_auth_gate_open()
+                || w.get_search_input_focused()
+                || w.get_settings_token_focused()
+                || w.get_settings_playlist_focused();
+            hk_pump.set_suppress_plain(typing && st.borrow().window_focused && !st.borrow().window_hidden);
             if si_pump.poll_activated() {
                 rm_pump();
             }
             let mut regained_focus = false;
             if !st.borrow().window_hidden {
                 let mut now_focused = true;
+                let mut pending_media_hp: Option<*mut std::ffi::c_void> = None;
                 w.window().with_winit_window(|ww| {
                     let sz = ww.inner_size();
                     let mx = ww.is_maximized();
                     let cur_g = (sz.width, sz.height, mx);
-                    if *lwg.borrow() != cur_g && sz.width > 0 && sz.height > 0 {
-                        *lwg.borrow_mut() = cur_g;
-                        if let Some(hp) = winit_hwnd_ptr(ww) {
+                    if let Some(hp) = winit_hwnd_ptr(ww) {
+                        if !wia.get() {
+                            if apply_hwnd_icons(hp, &[], 0, 0) {
+                                wia.set(true);
+                            }
                             apply_window_corners(hp, mx);
                         }
-                    }
-                    if let Some(hp) = winit_hwnd_ptr(ww) {
+                        if !mat.get() {
+                            pending_media_hp = Some(hp);
+                        }
+                        if *lwg.borrow() != cur_g && sz.width > 0 && sz.height > 0 {
+                            *lwg.borrow_mut() = cur_g;
+                            apply_window_corners(hp, mx);
+                        }
                         now_focused = is_hwnd_foreground(hp);
                     }
                 });
+                if let Some(hp) = pending_media_hp {
+                    mat.set(true);
+                    let uw = w.as_weak();
+                    if let Some(media) = MediaSession::new(Some(hp), move |action| {
+                        let uw2 = uw.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(win) = uw2.upgrade() {
+                                match action {
+                                    OsMediaAction::Toggle => win.invoke_play_pause(),
+                                    OsMediaAction::Play => {
+                                        if !win.get_is_playing() {
+                                            win.invoke_play_pause();
+                                        }
+                                    }
+                                    OsMediaAction::Pause => {
+                                        if win.get_is_playing() {
+                                            win.invoke_play_pause();
+                                        }
+                                    }
+                                    OsMediaAction::Next => win.invoke_next_track(),
+                                    OsMediaAction::Prev => win.invoke_prev_track(),
+                                }
+                            }
+                        });
+                    }) {
+                        st_attach_media(&st, media);
+                    }
+                }
                 let mut s = st.borrow_mut();
                 if now_focused && !s.window_focused {
                     regained_focus = true;
@@ -3590,7 +3704,13 @@ fn main() -> Result<(), slint::PlatformError> {
                             if let Some(sb) = s.active_stream_buf.take() {
                                 sb.cancel();
                             }
-                            if message.contains("аудиоформат") {
+                            let is_codec_err = message.contains("аудиоформат")
+                                || message.contains("Ошибка декодирования")
+                                || message.contains("Ошибка декодера")
+                                || message.contains("unsupported feature")
+                                || message.contains("aac:")
+                                || message.contains("Повреждённый аудиопоток");
+                            if is_codec_err {
                                 if let Some(cp) = s.db.get_cache_file(&track_key) {
                                     let _ = fs::remove_file(&cp);
                                     s.db.remove_cache_entry(&track_key);
@@ -3631,15 +3751,15 @@ fn main() -> Result<(), slint::PlatformError> {
                                     Some(sid) if !sid.is_empty() => FallbackKind::FckToOriginal(sid),
                                     _ => FallbackKind::Fail,
                                 }
-                            } else if !s.mp3_fallback_tried_for_current
-                                && message.contains("аудиоформат")
-                            {
+                            } else if !s.mp3_fallback_tried_for_current && is_codec_err {
                                 let info = s.tracks.get(&track_key).and_then(|t| {
                                     (t.source == "yandex" && !t.source_id.is_empty())
                                         .then(|| t.source_id.clone())
                                 });
                                 if let Some(sid) = info {
                                     s.mp3_fallback_tried_for_current = true;
+                                    let pos = s.audio.position_ms();
+                                    s.pending_fallback_seek_ms = (pos > 1500).then_some(pos);
                                     s.is_buffering = true;
                                     s.buffering_started_at = Some(Instant::now());
                                     FallbackKind::RetryMp3(sid)
@@ -3794,9 +3914,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 dirty = true;
             }
 
-            if let Some(local_tracks) = LOCAL_SCAN_RESULTS.with(|lr| lr.borrow_mut().take()) {
+            if let Some(scan) = LOCAL_SCAN_RESULTS.with(|lr| lr.borrow_mut().take()) {
+                let LocalScanResult {
+                    tracks: local_tracks,
+                    accessible_roots,
+                } = scan;
                 let mut s = st.borrow_mut();
-                s.local_count = local_tracks.len() as i32;
                 let mut local_keys = Vec::with_capacity(local_tracks.len());
                 let mut valid_local_set = HashSet::with_capacity(local_tracks.len());
                 for mut t in local_tracks {
@@ -3814,8 +3937,18 @@ fn main() -> Result<(), slint::PlatformError> {
                     local_keys.push(t.key.clone());
                     s.tracks.insert(t.key.clone(), t);
                 }
-                s.tracks.retain(|k, t| t.local_path.is_none() || valid_local_set.contains(k));
-                s.db.delete_missing_local_tracks(&valid_local_set);
+                if !accessible_roots.is_empty() {
+                    s.tracks.retain(|k, t| {
+                        let Some(lp) = t.local_path.as_deref() else {
+                            return true;
+                        };
+                        let p = Path::new(lp);
+                        let under_accessible = accessible_roots.iter().any(|r| p.starts_with(r));
+                        !under_accessible || valid_local_set.contains(k)
+                    });
+                    s.db.delete_missing_local_tracks_in_roots(&valid_local_set, &accessible_roots);
+                }
+                s.local_count = s.tracks.values().filter(|t| t.local_path.is_some()).count() as i32;
                 if s.wave_keys.is_empty() {
                     s.rebuild_wave_ranking();
                 } else if s.playback_ctx == PlaybackContext::Wave {
@@ -4237,6 +4370,9 @@ fn main() -> Result<(), slint::PlatformError> {
                                 let _ = s.db.upsert_track(&db_copy);
                             }
                             s.is_buffering = true;
+                            if let Some(resume_ms) = s.pending_fallback_seek_ms.take() {
+                                s.audio.send(AudioCmd::SeekMs(resume_ms));
+                            }
                             s.cache.is_enabled()
                         };
                         begin_remote_stream(&st, &w, key, r.url, r.ext, allow_cache);
@@ -4272,7 +4408,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         match msg.res {
                             Ok(acct) => {
                                 if save_on_ok {
-                                    save_setting("yandex_token", &msg.token);
+                                    save_yandex_token(&msg.token);
                                 }
                                 let need_fck = {
                                     let mut s = st.borrow_mut();
@@ -4311,7 +4447,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     AuthResultOrigin::Settings => match msg.res {
                         Ok(acct) => {
-                            save_setting("yandex_token", &msg.token);
+                            save_yandex_token(&msg.token);
                             {
                                 let mut s = st.borrow_mut();
                                 s.yandex_token = msg.token.clone();
@@ -4702,12 +4838,6 @@ fn main() -> Result<(), slint::PlatformError> {
         let tt = Rc::clone(&toast_timer);
         ui.on_prev_track(move || {
             let Some(w) = ui_w.upgrade() else { return };
-            if st.borrow().audio.position_ms() > 5000 {
-                st.borrow().audio.send(AudioCmd::SeekMs(0));
-                w.set_progress(0.0);
-                w.set_current_time(SharedString::from("0:00"));
-                return;
-            }
             let pk = st.borrow().prev_track_key();
             if let Some(k) = pk {
                 start_playing_track(&st, &w, &tt, k, false, false);
@@ -5718,9 +5848,49 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let st = Rc::clone(&state);
         let ui_w = ui.as_weak();
+        ui.on_open_artist_photo(move || {
+            let mut s = st.borrow_mut();
+            let id = s.artist_page.artist_id.clone();
+            let url = s.artist_page.cover_url_hq.clone();
+            if id.is_empty() || url.is_empty() {
+                return;
+            }
+            let key = format!("art_hq_{}", id);
+            if s.images.get(&key).is_some() {
+                return;
+            }
+            let cached_p = s.cache.cover_path(&key);
+            if cached_p.exists() {
+                if let Some(loaded) = load_image_from_path(&cached_p) {
+                    s.images.insert(key, loaded);
+                    if let Some(w) = ui_w.upgrade() {
+                        s.refresh_ui(&w);
+                    }
+                    return;
+                }
+            }
+            let client = s.sources.clone();
+            let cache = s.cache.clone();
+            let rt = Arc::clone(&s.rt);
+            rt.spawn(async move {
+                let key_bg = key.clone();
+                let res = client.fetch_and_cache_cover(&cache, &key_bg, &url).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    COVER_RESULTS.with(|cr| cr.borrow_mut().push((key, res)));
+                });
+            });
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let ui_w = ui.as_weak();
         ui.on_cycle_wave_genre(move || {
-            st.borrow_mut().genre_idx = (st.borrow().genre_idx + 1) % GENRES.len();
-            st.borrow_mut().rebuild_wave_ranking();
+            let next = (st.borrow().genre_idx + 1) % GENRES.len();
+            {
+                let mut s = st.borrow_mut();
+                s.genre_idx = next;
+                s.rebuild_wave_ranking();
+            }
             if let Some(w) = ui_w.upgrade() {
                 trigger_wave_fetch(&st, &w, false, false);
             }
@@ -5730,8 +5900,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let st = Rc::clone(&state);
         let ui_w = ui.as_weak();
         ui.on_cycle_wave_region(move || {
-            st.borrow_mut().region_idx = (st.borrow().region_idx + 1) % REGIONS.len();
-            st.borrow_mut().rebuild_wave_ranking();
+            let next = (st.borrow().region_idx + 1) % REGIONS.len();
+            {
+                let mut s = st.borrow_mut();
+                s.region_idx = next;
+                s.rebuild_wave_ranking();
+            }
             if let Some(w) = ui_w.upgrade() {
                 st.borrow().refresh_ui(&w);
             }
@@ -5741,8 +5915,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let st = Rc::clone(&state);
         let ui_w = ui.as_weak();
         ui.on_cycle_wave_mood(move || {
-            st.borrow_mut().mood_idx = (st.borrow().mood_idx + 1) % MOODS.len();
-            st.borrow_mut().rebuild_wave_ranking();
+            let next = (st.borrow().mood_idx + 1) % MOODS.len();
+            {
+                let mut s = st.borrow_mut();
+                s.mood_idx = next;
+                s.rebuild_wave_ranking();
+            }
             if let Some(w) = ui_w.upgrade() {
                 st.borrow().refresh_ui(&w);
             }
@@ -5970,7 +6148,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             let payload = serde_json::json!({
                 "app": "FckYandex",
-                "version": "2.7.2",
+                "version": "3.1.1",
                 "count": snapshot.len(),
                 "tracks": snapshot,
             });
@@ -6104,7 +6282,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_save_yandex_token(move |token| {
             let cleaned = sanitize_token(token.as_str());
             if cleaned.is_empty() {
-                save_setting("yandex_token", "");
+                save_yandex_token("");
                 {
                     let mut s = st.borrow_mut();
                     s.auth_gen.fetch_add(1, Ordering::SeqCst);
@@ -6707,7 +6885,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
         let hwnd_ptr = winit_hwnd_ptr(ww);
         if let Some(hp) = hwnd_ptr {
-            apply_hwnd_icons(hp, &irgba, w, h);
+            if apply_hwnd_icons(hp, &irgba, w, h) {
+                window_icons_applied.set(true);
+            }
             apply_window_corners(hp, ww.is_maximized());
         }
         let uw = ui.as_weak();
@@ -6733,6 +6913,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             });
         }) {
+            media_attached.set(true);
             st_attach_media(&state, media);
         }
     });
@@ -6771,20 +6952,54 @@ fn open_oauth_guide_in_browser() -> bool {
     let Some(path) = target else { return false };
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let path_s = path.to_string_lossy().to_string();
-        std::process::Command::new("cmd.exe")
-            .args(["/C", "start", "", &path_s])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .is_ok()
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let rc = unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+        rc > 32
     }
     #[cfg(not(windows))]
     {
         let _ = path;
         false
     }
+}
+
+fn format_monthly_listeners(n: i64) -> String {
+    if n <= 0 {
+        return String::new();
+    }
+    let digits = n.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(' ');
+        }
+        grouped.push(ch);
+    }
+    let m100 = n % 100;
+    let m10 = n % 10;
+    let word = if (11..=14).contains(&m100) {
+        "слушателей"
+    } else if m10 == 1 {
+        "слушатель"
+    } else if (2..=4).contains(&m10) {
+        "слушателя"
+    } else {
+        "слушателей"
+    };
+    format!("{} {} в месяц", grouped, word)
 }
 
 fn trigger_auth_verify(

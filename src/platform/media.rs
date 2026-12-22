@@ -16,18 +16,27 @@ pub struct MediaSession {
 }
 
 fn encode_file_uri(raw: &str) -> String {
-    if !raw.starts_with("file:///") {
+    let normalized = if raw.starts_with("file:///") {
+        raw.to_string()
+    } else if raw.len() >= 3 && raw.as_bytes()[1] == b':' {
+        format!("file:///{}", raw.replace('\\', "/"))
+    } else {
         return raw.to_string();
-    }
-    let rest = &raw["file:///".len()..];
-    let mut out = String::from("file:///");
-    for b in rest.bytes() {
-        match b {
-            b' ' => out.push_str("%20"),
-            b'#' => out.push_str("%23"),
-            b'%' => out.push_str("%25"),
-            b'?' => out.push_str("%3F"),
-            _ => out.push(b as char),
+    };
+    let rest = &normalized["file:///".len()..];
+    let mut out = String::with_capacity(normalized.len() + 16);
+    out.push_str("file:///");
+    for ch in rest.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '/' | ':' | '-' | '_' | '.' | '~' | '(' | ')' | '+') {
+            out.push(ch);
+        } else {
+            let mut buf = [0u8; 4];
+            for b in ch.encode_utf8(&mut buf).bytes() {
+                out.push('%');
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
         }
     }
     out

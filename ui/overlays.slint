@@ -376,7 +376,7 @@ export component BottomPlayerBar inherits Rectangle {
                         width: 100%; height: 100%;
                         mouse-cursor: pointer;
                         pointer-event(ev) => {
-                            if (ev.button == PointerEventButton.left && (ev.kind == PointerEventKind.down || self.pressed)) {
+                            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
                                 root.set-volume(max(0.0, min(1.0, self.mouse-x / max(1px, parent.width))));
                             }
                         }
@@ -419,9 +419,13 @@ export component BottomPlayerBar inherits Rectangle {
                 height: 28px;
                 background: transparent;
 
+                property <bool> dragging: false;
+                property <float> drag-progress: 0.0;
+                property <float> display-progress: self.dragging ? self.drag-progress : root.progress;
+
                 for val[i] in root.bars : Rectangle {
                     property <float> ratio: i / max(1, root.bars.length - 1);
-                    property <bool> played: ratio <= root.progress;
+                    property <bool> played: ratio <= parent.display-progress;
                     property <float> h-frac: max(0.22, min(1.0, val));
 
                     x: (parent.width - 3px) * ratio;
@@ -434,7 +438,7 @@ export component BottomPlayerBar inherits Rectangle {
                 }
 
                 Rectangle {
-                    x: (parent.width - 2px) * max(0.0, min(1.0, root.progress));
+                    x: (parent.width - 2px) * max(0.0, min(1.0, parent.display-progress));
                     y: 1px;
                     width: 2px;
                     height: parent.height - 2px;
@@ -446,13 +450,25 @@ export component BottomPlayerBar inherits Rectangle {
                     width: 100%; height: 100%;
                     mouse-cursor: pointer;
                     pointer-event(ev) => {
-                        if (ev.button == PointerEventButton.left && (ev.kind == PointerEventKind.down || self.pressed)) {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            parent.dragging = true;
+                            parent.drag-progress = max(0.0, min(1.0, self.mouse-x / max(1px, parent.width)));
+                        } else if (ev.kind == PointerEventKind.up && parent.dragging) {
+                            parent.dragging = false;
                             root.seek(max(0.0, min(1.0, self.mouse-x / max(1px, parent.width))));
+                        } else if (ev.kind == PointerEventKind.cancel) {
+                            parent.dragging = false;
                         }
                     }
                     moved => {
-                        if (self.pressed) {
-                            root.seek(max(0.0, min(1.0, self.mouse-x / max(1px, parent.width))));
+                        if (parent.dragging) {
+                            parent.drag-progress = max(0.0, min(1.0, self.mouse-x / max(1px, parent.width)));
+                        }
+                    }
+                    changed pressed => {
+                        if (!self.pressed && parent.dragging) {
+                            parent.dragging = false;
+                            root.seek(parent.drag-progress);
                         }
                     }
                 }
@@ -1899,7 +1915,7 @@ export component AuthGate inherits Rectangle {
     in property <bool> checking: false;
     in property <string> error-text: "";
     in property <bool> allow-offline: false;
-    in property <string> version-label: "v2.7.2";
+    in property <string> version-label: "v3.1.1";
 
     callback submit(string);
     callback retry();
@@ -2096,7 +2112,7 @@ export component AuthGate inherits Rectangle {
                         }
                     }
                     Text {
-                        text: "Хранится в %APPDATA%\\FckYandex\\settings.ini · никому не передаётся";
+                        text: "Хранится в зашифрованном %APPDATA%\\FckYandex\\token.crypt · никому не передаётся";
                         color: Theme.text-muted;
                         font-size: 11.5px;
                         vertical-alignment: center;

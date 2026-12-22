@@ -1808,7 +1808,7 @@ export component SettingsView inherits Rectangle {
                         }
                         TogglePill {
                             label: root.cache-enabled ? "Вкл" : "Выкл";
-                            checked: root.cache-enabled;
+                            checked <=> root.cache-enabled;
                             toggled(on) => { root.toggle-cache-enabled(on); }
                         }
                     }
@@ -1889,7 +1889,7 @@ export component SettingsView inherits Rectangle {
                         }
 
                         Text {
-                            text: "Токен никуда на наши серверы не уходит — он хранится только локально на вашем ПК (settings.ini в AppData\\Roaming\\FckYandex). Никому его не передавайте!";
+                            text: "Токен никуда на наши серверы не уходит — он хранится только локально на вашем ПК в зашифрованном файле (%APPDATA%\\FckYandex\\token.crypt). Никому его не передавайте!";
                             color: Theme.text-secondary;
                             font-size: Theme.text-caption;
                             wrap: word-wrap;
@@ -2371,6 +2371,7 @@ export component SettingsView inherits Rectangle {
 export component ArtistView inherits Rectangle {
     in property <string> artist-name: "";
     in property <string> artist-genre: "";
+    in property <string> artist-listeners: "";
     in property <bool> has-cover: false;
     in property <image> cover;
     in property <bool> loading: false;
@@ -2379,6 +2380,7 @@ export component ArtistView inherits Rectangle {
     in property <[ReleaseItem]> releases;
     in property <string> current-track-key: "";
     callback go-back();
+    callback open-photo();
     callback play-track(string);
     callback like-track(string);
     callback dislike-track(string);
@@ -2410,7 +2412,8 @@ export component ArtistView inherits Rectangle {
                     clip: true;
                     background: #1b1721;
                     border-width: 1px;
-                    border-color: Theme.border-image;
+                    border-color: root.has-cover && art-cov-ta.has-hover ? Theme.border-strong : Theme.border-image;
+                    animate border-color { duration: Theme.dur-hover; easing: ease-out; }
 
                     if root.has-cover : Image {
                         width: 100%; height: 100%;
@@ -2423,6 +2426,11 @@ export component ArtistView inherits Rectangle {
                         commands: Icons.disc;
                         icon-size: 32px;
                         stroke-color: Theme.text-muted;
+                    }
+                    art-cov-ta := TouchArea {
+                        enabled: root.has-cover;
+                        mouse-cursor: root.has-cover ? pointer : default;
+                        clicked => { root.open-photo(); }
                     }
                 }
 
@@ -2444,8 +2452,10 @@ export component ArtistView inherits Rectangle {
                         font-weight: 700;
                         overflow: elide;
                     }
-                    if root.artist-genre != "" : Text {
-                        text: root.artist-genre;
+                    if root.artist-genre != "" || root.artist-listeners != "" : Text {
+                        text: root.artist-genre != "" && root.artist-listeners != ""
+                            ? root.artist-genre + " · " + root.artist-listeners
+                            : (root.artist-genre != "" ? root.artist-genre : root.artist-listeners);
                         color: Theme.text-muted;
                         font-size: Theme.text-caption;
                     }

@@ -88,12 +88,28 @@ pub fn read_local_lyrics(audio_path: &Path, duration_secs: i32) -> Option<Lyrics
     None
 }
 
-pub fn scan_local_folders(folders: &[PathBuf], cache: &DiskCache) -> Vec<Track> {
-    let mut found = Vec::new();
+pub struct LocalScanResult {
+    pub tracks: Vec<Track>,
+    pub accessible_roots: Vec<PathBuf>,
+}
+
+pub fn scan_local_folders_checked(folders: &[PathBuf], cache: &DiskCache) -> LocalScanResult {
+    let mut tracks = Vec::new();
+    let mut accessible_roots = Vec::new();
     for folder in folders {
-        walk_dir(folder, 0, 4, cache, &mut found);
+        if fs::read_dir(folder).is_ok() {
+            accessible_roots.push(folder.clone());
+            walk_dir(folder, 0, 4, cache, &mut tracks);
+        }
     }
-    found
+    LocalScanResult {
+        tracks,
+        accessible_roots,
+    }
+}
+
+pub fn scan_local_folders(folders: &[PathBuf], cache: &DiskCache) -> Vec<Track> {
+    scan_local_folders_checked(folders, cache).tracks
 }
 
 fn walk_dir(dir: &Path, depth: usize, max_depth: usize, cache: &DiskCache, out: &mut Vec<Track>) {

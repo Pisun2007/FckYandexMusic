@@ -24,7 +24,9 @@ pub struct ArtistPageData {
     pub artist_id: String,
     pub name: String,
     pub genre: String,
+    pub monthly_listeners: i64,
     pub cover_url: String,
+    pub cover_url_hq: String,
     pub top_tracks: Vec<Track>,
     pub releases: Vec<ReleaseInfo>,
 }
@@ -98,7 +100,7 @@ fn year_of(v: &Value) -> i32 {
         .unwrap_or(0) as i32
 }
 
-fn cover_of(v: &Value) -> String {
+fn cover_of_size(v: &Value, size: &str) -> String {
     let raw = v
         .get("coverUri")
         .and_then(|c| c.as_str())
@@ -106,7 +108,11 @@ fn cover_of(v: &Value) -> String {
         .or_else(|| v.get("ogImage").and_then(|c| c.as_str()))
         .or_else(|| v.get("cover").and_then(|c| c.get("uri")).and_then(|c| c.as_str()))
         .unwrap_or("");
-    normalize_cover_uri(raw, "400x400")
+    normalize_cover_uri(raw, size)
+}
+
+fn cover_of(v: &Value) -> String {
+    cover_of_size(v, "400x400")
 }
 
 fn genre_text_from_genres(v: &Value) -> String {
@@ -161,7 +167,10 @@ pub async fn fetch_artist_page(
         return Err(format!("Исполнитель «{}» не найден в Яндекс Музыке", artist_name));
     }
 
-    let val = yx.artist_raw(&artist_id).await?;
+    let val = match yx.artist_raw(&artist_id).await {
+        Ok(v) => v,
+        Err(_) => yx.artist_fallback_raw(&artist_id).await?,
+    };
     let artist_val = val.get("artist").unwrap_or(&Value::Null);
     let name = artist_val
         .get("name")
@@ -170,7 +179,22 @@ pub async fn fetch_artist_page(
         .trim()
         .to_string();
     let genre = genre_text_from_genres(artist_val);
+    let monthly_listeners = val
+        .get("stats")
+        .and_then(|s| s.get("lastMonthListeners"))
+        .and_then(|n| n.as_i64())
+        .or_else(|| {
+            artist_val
+                .get("stats")
+                .and_then(|s| s.get("lastMonthListeners"))
+                .and_then(|n| n.as_i64())
+        })
+        .or_else(|| {
+            val.get("lastMonthListeners").and_then(|n| n.as_i64())
+        })
+        .unwrap_or(0);
     let cover_url = cover_of(artist_val);
+    let cover_url_hq = cover_of_size(artist_val, "1000x1000");
 
     let mut top_tracks = Vec::new();
     let mut seen_keys = std::collections::HashSet::new();
@@ -272,7 +296,9 @@ pub async fn fetch_artist_page(
         artist_id,
         name,
         genre,
+        monthly_listeners,
         cover_url,
+        cover_url_hq,
         top_tracks,
         releases,
     })

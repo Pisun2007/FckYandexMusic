@@ -10,6 +10,7 @@ use crate::models::{contains_cyrillic, make_track_key, Track};
 const BASE_URL: &str = "https://api.music.yandex.net";
 const SIGN_SECRET: &str = "kzqU4XhfCaY6B6JTHODeq5";
 const CLIENT_HEADER: &str = "YandexMusicDesktopAppWindows/5.42.0";
+const PREFERRED_CODECS: [&str; 3] = ["mp3", "flac", "flac-mp4"];
 const AUDIO_CODECS: [&str; 5] = ["mp3", "flac", "aac", "aac-mp4", "flac-mp4"];
 
 pub const NO_TOKEN_MESSAGE: &str =
@@ -282,15 +283,11 @@ impl YandexClient {
             .await
             .map_err(|e| format!("Яндекс Музыка: сеть недоступна ({})", e))?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(format!("Яндекс Музыка: HTTP {}", status.as_u16()));
-        }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        Ok(unwrap_result(val))
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("Яндекс Музыка: не удалось прочитать ответ ({})", e))?;
+        parse_post_json_body(status.as_u16(), &text)
     }
 
     pub async fn rotor_feedback(
@@ -491,6 +488,11 @@ impl YandexClient {
     }
 
     pub async fn artist_raw(&self, artist_id: &str) -> Result<Value, String> {
+        self.get_json(&format!("/artists/{}/brief-info", artist_id), &[])
+            .await
+    }
+
+    pub async fn artist_fallback_raw(&self, artist_id: &str) -> Result<Value, String> {
         self.get_json(&format!("/artists/{}", artist_id), &[]).await
     }
 
@@ -594,6 +596,9 @@ impl YandexClient {
     }
 
     pub async fn resolve_stream(&self, track_id: &str) -> Result<ResolvedStream, String> {
+        if let Ok(s) = self.resolve_stream_with_codecs(track_id, &PREFERRED_CODECS, &["nq", "lossless", "lq"]).await {
+            return Ok(s);
+        }
         match self.resolve_stream_with_codecs(track_id, &AUDIO_CODECS, &["nq", "lossless", "lq"]).await {
             Ok(s) => Ok(s),
             Err(primary_err) => self
@@ -650,7 +655,15 @@ impl YandexClient {
                 best = Some((bitrate, codec, info_url));
             }
         }
-        let (bitrate, codec, info_url) = best.ok_or_else(|| "Нет подходящего download-info".to_string())?;
+        let (bitrate, codec, raw_info_url) = best.ok_or_else(|| "Нет подходящего download-info".to_string())?;
+        let info_url = if let Some(rest) = raw_info_url.strip_prefix("http://") {
+            format!("https://{}", rest)
+        } else {
+            raw_info_url
+        };
+        if !info_url.starts_with("https://") {
+            return Err("Небезопасный URL download-info".to_string());
+        }
         let xml = self
             .http
             .get(&info_url)
@@ -661,6 +674,14 @@ impl YandexClient {
             .await
             .map_err(|e| format!("Ошибка чтения XML download-info: {}", e))?;
         let host = extract_xml_tag(&xml, "host").ok_or_else(|| "Нет host в download-info".to_string())?;
+        let host_ok = !host.is_empty()
+            && host.len() <= 253
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        if !host_ok {
+            return Err("Некорректный host в download-info".to_string());
+        }
         let dpath = extract_xml_tag(&xml, "path").ok_or_else(|| "Нет path в download-info".to_string())?;
         let ts = extract_xml_tag(&xml, "ts").ok_or_else(|| "Нет ts в download-info".to_string())?;
         let s_val = extract_xml_tag(&xml, "s").ok_or_else(|| "Нет s в download-info".to_string())?;
@@ -844,9 +865,28 @@ fn md5_hex(data: &[u8]) -> String {
     out
 }
 
+fn parse_post_json_body(status: u16, text: &str) -> Result<Value, String> {
+    if !(200..300).contains(&status) {
+        let msg = match status {
+            401 => "Яндекс Музыка: недействительный или истёкший OAuth-токен (HTTP 401)".to_string(),
+            403 => "Яндекс Музыка: доступ запрещён (HTTP 403)".to_string(),
+            429 => "Яндекс Музыка: превышен лимит запросов (HTTP 429)".to_string(),
+            500..=599 => format!("Яндекс Музыка: ошибка сервера (HTTP {})", status),
+            _ => format!("Яндекс Музыка: HTTP {}", status),
+        };
+        return Err(msg);
+    }
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    let val: Value = serde_json::from_str(text)
+        .map_err(|e| format!("Яндекс Музыка: некорректный JSON ответа ({})", e))?;
+    Ok(unwrap_result(val))
+}
+
 fn unwrap_result(val: Value) -> Value {
-    if val.get("result").is_some() && val.get("invocationInfo").is_some() {
-        val.get("result").cloned().unwrap_or(Value::Null)
+    if let Some(res) = val.get("result") {
+        res.clone()
     } else {
         val
     }
@@ -1328,5 +1368,19 @@ mod tests {
         });
         let t = parse_track(&v).expect("parsed");
         assert_eq!(t.title, "BlastZone");
+    }
+
+    #[test]
+    fn post_json_body_surfaces_http_and_json_errors() {
+        assert!(parse_post_json_body(401, "").unwrap_err().contains("401"));
+        assert!(parse_post_json_body(403, "").unwrap_err().contains("403"));
+        assert!(parse_post_json_body(429, "").unwrap_err().contains("429"));
+        assert!(parse_post_json_body(503, "").unwrap_err().contains("503"));
+        assert!(parse_post_json_body(200, "{bad json").unwrap_err().contains("JSON"));
+        assert_eq!(parse_post_json_body(200, "").unwrap(), Value::Null);
+        assert_eq!(
+            parse_post_json_body(200, r#"{"result":{"ok":true}}"#).unwrap()["ok"],
+            true
+        );
     }
 }

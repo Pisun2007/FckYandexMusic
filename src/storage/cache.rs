@@ -20,6 +20,24 @@ pub struct DiskCache {
     enabled: Arc<AtomicBool>,
 }
 
+pub fn safe_cache_key(track_key: &str) -> String {
+    let trimmed = track_key.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 96
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return trimmed.to_string();
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in trimmed.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("k_{:016x}", h)
+}
+
 impl DiskCache {
     pub fn new(app_data_dir: &Path) -> Self {
         let root = app_data_dir.join("cache");
@@ -64,7 +82,8 @@ impl DiskCache {
             "flac" | "ogg" | "wav" | "m4a" | "aac" => ext.to_ascii_lowercase(),
             _ => "mp3".to_string(),
         };
-        self.audio_dir.join(format!("{}.{}", track_key, safe_ext))
+        let safe_key = safe_cache_key(track_key);
+        self.audio_dir.join(format!("{}.{}", safe_key, safe_ext))
     }
 
     pub fn temp_audio_path(&self, track_key: &str, ext: &str) -> PathBuf {
@@ -80,7 +99,8 @@ impl DiskCache {
     }
 
     pub fn cover_path(&self, track_key: &str) -> PathBuf {
-        self.covers_dir.join(format!("{}.jpg", track_key))
+        let safe_key = safe_cache_key(track_key);
+        self.covers_dir.join(format!("{}.jpg", safe_key))
     }
 
     pub fn existing_audio(&self, db: &Database, track_key: &str) -> Option<PathBuf> {
@@ -121,10 +141,19 @@ impl DiskCache {
             if keep_key == Some(key.as_str()) {
                 continue;
             }
-            let _ = fs::remove_file(&path_str);
-            db.remove_cache_entry(&key);
-            current = current.saturating_sub(size);
-            evicted.push(key);
+            match fs::remove_file(&path_str) {
+                Ok(()) => {
+                    db.remove_cache_entry(&key);
+                    current = current.saturating_sub(size);
+                    evicted.push(key);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    db.remove_cache_entry(&key);
+                    current = current.saturating_sub(size);
+                    evicted.push(key);
+                }
+                Err(_) => {}
+            }
         }
         evicted
     }
@@ -188,6 +217,46 @@ impl DiskCache {
         clear_dir(&self.audio_dir);
         clear_dir(&self.covers_dir);
         db.clear_cache_entries();
+    }
+
+    pub fn reconcile_audio_cache(&self, db: &Database) {
+        let mut valid_paths = std::collections::HashSet::new();
+        for (key, path_str, _) in db.cache_entries_lru() {
+            let p = PathBuf::from(&path_str);
+            if p.exists() {
+                valid_paths.insert(p);
+            } else {
+                db.remove_cache_entry(&key);
+            }
+        }
+        let my_pid = std::process::id().to_string();
+        let now = std::time::SystemTime::now();
+        if let Ok(rd) = fs::read_dir(&self.audio_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                if p.extension().and_then(|e| e.to_str()) == Some("part") {
+                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let from_other_pid = !fname.contains(&format!(".{}.", my_pid));
+                    let is_stale = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| now.duration_since(t).ok())
+                        .map(|d| d.as_secs() > 3600)
+                        .unwrap_or(false);
+                    if from_other_pid || is_stale {
+                        let _ = fs::remove_file(&p);
+                    }
+                    continue;
+                }
+                if !valid_paths.contains(&p) {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
     }
 }
 

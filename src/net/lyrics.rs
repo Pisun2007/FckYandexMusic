@@ -1476,7 +1476,9 @@ pub fn parse_lrc(raw: &str, duration_secs: i32) -> Vec<LyricEntry> {
             }
             if offset_ms != 0 {
                 for (wms, _) in &mut word_marks {
-                    *wms = apply_offset(*wms);
+                    if *wms != line_ms {
+                        *wms = apply_offset(*wms);
+                    }
                 }
             }
             stamped.push((line_ms, clean_text, word_marks));
