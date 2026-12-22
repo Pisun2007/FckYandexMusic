@@ -57,6 +57,7 @@ export component MainWindow inherits Window {
     in-out property <int> fullscreen-mode: 0;
     in-out property <bool> home-karaoke-open: false;
     in-out property <bool> home-vol-open: false;
+    in-out property <bool> hotkeys-menu-open: false;
     in-out property <bool> auth-gate-open: true;
     in-out property <string> auth-token-input: "";
     in-out property <bool> auth-checking: false;
@@ -329,6 +330,10 @@ export component MainWindow inherits Window {
                     root.home-vol-open = false;
                     return accept;
                 }
+                if (root.hotkeys-menu-open) {
+                    root.hotkeys-menu-open = false;
+                    return accept;
+                }
                 if (root.fullscreen-open) {
                     root.fullscreen-open = false;
                     return accept;
@@ -501,6 +506,20 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             spacing: 4px;
                             alignment: end;
+
+                            if !root.auth-gate-open : IconButton {
+                                y: (parent.height - self.height) / 2;
+                                width: 30px; height: 30px;
+                                icon: Icons.keyboard; icon-size: 15px;
+                                active: root.hotkeys-menu-open;
+                                active-color: Theme.text-primary;
+                                tooltip: "Горячие клавиши";
+                                tooltip-above: false;
+                                tooltip-align-right: true;
+                                clicked => {
+                                    root.hotkeys-menu-open = !root.hotkeys-menu-open;
+                                }
+                            }
 
                             if !root.auth-gate-open : IconButton {
                                 y: (parent.height - self.height) / 2;
@@ -1032,23 +1051,44 @@ export component MainWindow inherits Window {
                                         horizontal-alignment: center;
                                     }
 
-                                    Text {
-                                        text: root.has-current-track
-                                            ? root.current-track.title
-                                            : (root.wave-loading ? "Подбираем треки…" : "Ничего не играет");
-                                        color: home-title-ta.has-hover && root.has-current-track ? Theme.accent-hover : #ffffff;
-                                        font-family: Theme.font-sans;
-                                        font-size: 36px;
-                                        font-weight: 700;
-                                        horizontal-alignment: center;
-                                        overflow: elide;
-                                        animate color { duration: Theme.dur-hover; easing: ease-out; }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 10px;
 
-                                        home-title-ta := TouchArea {
-                                            enabled: root.has-current-track;
-                                            mouse-cursor: pointer;
-                                            clicked => {
-                                                root.open-album(root.current-track.album-id, root.current-track.album != "" ? root.current-track.album : root.current-track.title, root.current-track.artist);
+                                        Text {
+                                            text: root.has-current-track
+                                                ? root.current-track.title
+                                                : (root.wave-loading ? "Подбираем треки…" : "Ничего не играет");
+                                            color: home-title-ta.has-hover && root.has-current-track ? Theme.accent-hover : #ffffff;
+                                            font-family: Theme.font-sans;
+                                            font-size: 36px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            overflow: elide;
+                                            animate color { duration: Theme.dur-hover; easing: ease-out; }
+
+                                            home-title-ta := TouchArea {
+                                                enabled: root.has-current-track;
+                                                mouse-cursor: pointer;
+                                                clicked => {
+                                                    root.open-album(root.current-track.album-id, root.current-track.album != "" ? root.current-track.album : root.current-track.title, root.current-track.artist);
+                                                }
+                                            }
+                                        }
+
+                                        if root.has-current-track && root.current-track.fck-replaced : Rectangle {
+                                            width: 24px;
+                                            height: 24px;
+                                            y: (parent.height - self.height) / 2 + 2px;
+                                            horizontal-stretch: 0;
+                                            background: transparent;
+                                            VecIcon {
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                commands: Icons.fck-censor;
+                                                icon-size: 20px;
+                                                stroke-w: 1.9px;
+                                                stroke-color: Theme.text-secondary;
                                             }
                                         }
                                     }
@@ -1506,7 +1546,7 @@ export component MainWindow inherits Window {
                                         mouse-cursor: pointer;
                                         clicked => {
                                             root.ensure-current-lyrics();
-                                            root.fullscreen-mode = 2;
+                                            root.fullscreen-mode = root.lyrics.length > 0 ? 2 : 1;
                                             root.fullscreen-open = true;
                                         }
                                     }
@@ -1532,7 +1572,7 @@ export component MainWindow inherits Window {
                                         wrap: word-wrap;
                                     }
 
-                                    if !root.lyrics-loading && (root.lyrics.length > 0 || root.plain-lyrics.length > 0) : VerticalLayout {
+                                    if !root.lyrics-loading && root.lyrics.length > 0 : VerticalLayout {
                                         alignment: center;
                                         spacing: 11px;
                                         padding-top: 8px;
@@ -1594,53 +1634,54 @@ export component MainWindow inherits Window {
                                                 }
                                             }
                                         }
+                                    }
 
-                                        if root.lyrics.length == 0 : hk-plain-scroll := ScrollView {
-                                            vertical-stretch: 1;
-                                            property <bool> pending-jump: true;
-                                            property <int> jump-tries: 0;
-                                            property <string> track-key: root.current-track.key;
-                                            property <int> line-count: root.plain-lyrics.length;
-                                            property <length> cont-h: self.content-height;
-                                            property <length> vis-h: self.visible-height;
+                                    if !root.lyrics-loading && root.lyrics.length == 0 && root.plain-lyrics.length > 0 : hk-plain-scroll := ScrollView {
+                                        width: 100%;
+                                        height: 100%;
+                                        property <bool> pending-jump: true;
+                                        property <int> jump-tries: 0;
+                                        property <string> track-key: root.current-track.key;
+                                        property <int> line-count: root.plain-lyrics.length;
+                                        property <length> cont-h: self.content-height;
+                                        property <length> vis-h: self.visible-height;
 
-                                            function jump-to-progress() {
-                                                if (self.line-count <= 0 || self.vis-h < 60px || self.cont-h < 60px) {
-                                                    return;
-                                                }
-                                                if (self.cont-h <= self.vis-h && self.line-count * 24px > self.vis-h) {
-                                                    return;
-                                                }
-                                                self.content-y = -max(0px, self.cont-h - self.vis-h) * max(0.0, min(1.0, root.progress));
-                                                self.pending-jump = false;
+                                        function jump-to-progress() {
+                                            if (self.line-count <= 0 || self.vis-h < 60px || self.cont-h < 60px) {
+                                                return;
                                             }
-                                            init => { self.pending-jump = true; self.jump-tries = 0; }
-                                            changed track-key => { self.pending-jump = true; self.jump-tries = 0; }
-                                            changed cont-h => { if (self.pending-jump) { self.jump-to-progress(); } }
-                                            changed vis-h => { if (self.pending-jump) { self.jump-to-progress(); } }
+                                            if (self.cont-h <= self.vis-h && self.line-count * 24px > self.vis-h) {
+                                                return;
+                                            }
+                                            self.content-y = -max(0px, self.cont-h - self.vis-h) * max(0.0, min(1.0, root.progress));
+                                            self.pending-jump = false;
+                                        }
+                                        init => { self.pending-jump = true; self.jump-tries = 0; }
+                                        changed track-key => { self.pending-jump = true; self.jump-tries = 0; }
+                                        changed cont-h => { if (self.pending-jump) { self.jump-to-progress(); } }
+                                        changed vis-h => { if (self.pending-jump) { self.jump-to-progress(); } }
 
-                                            Timer {
-                                                interval: 40ms;
-                                                running: hk-plain-scroll.pending-jump && hk-plain-scroll.line-count > 0;
-                                                triggered => {
-                                                    hk-plain-scroll.jump-tries += 1;
-                                                    hk-plain-scroll.jump-to-progress();
-                                                    if (hk-plain-scroll.jump-tries >= 15) {
-                                                        hk-plain-scroll.pending-jump = false;
-                                                    }
+                                        Timer {
+                                            interval: 40ms;
+                                            running: hk-plain-scroll.pending-jump && hk-plain-scroll.line-count > 0;
+                                            triggered => {
+                                                hk-plain-scroll.jump-tries += 1;
+                                                hk-plain-scroll.jump-to-progress();
+                                                if (hk-plain-scroll.jump-tries >= 15) {
+                                                    hk-plain-scroll.pending-jump = false;
                                                 }
                                             }
+                                        }
 
-                                            VerticalLayout {
-                                                spacing: 8px;
-                                                padding-right: 6px;
-                                                for pl in root.plain-lyrics : Text {
-                                                    text: pl;
-                                                    color: #ffffffc8;
-                                                    font-size: 13px;
-                                                    font-weight: 500;
-                                                    wrap: word-wrap;
-                                                }
+                                        VerticalLayout {
+                                            spacing: 8px;
+                                            padding: 10px;
+                                            for pl in root.plain-lyrics : Text {
+                                                text: pl;
+                                                color: #ffffffc8;
+                                                font-size: 13px;
+                                                font-weight: 500;
+                                                wrap: word-wrap;
                                             }
                                         }
                                     }
@@ -1971,6 +2012,117 @@ export component MainWindow inherits Window {
                             seek-secs(s) => { root.seek-secs(s); }
                         }
 
+                    }
+                }
+            }
+
+            if root.hotkeys-menu-open : Rectangle {
+                width: 100%;
+                height: 100%;
+                z: 65;
+                background: transparent;
+
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.hotkeys-menu-open = false; }
+                }
+
+                Rectangle {
+                    width: 316px;
+                    height: hk-pop-col.preferred-height;
+                    x: max(12px, parent.width - self.width - 118px);
+                    y: Theme.titlebar-h + 6px;
+                    border-radius: 14px;
+                    background: Theme.surface-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-tooltip;
+                    clip: true;
+
+                    TouchArea { width: 100%; height: 100%; }
+
+                    hk-pop-col := VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+
+                        Text {
+                            text: "Горячие клавиши";
+                            color: Theme.text-primary;
+                            font-size: Theme.text-card;
+                            font-weight: 700;
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                        for row in [
+                            { slot: "mute", title: "Выключить звук", label: root.mute-hotkey-label },
+                            { slot: "prev", title: "Предыдущий трек", label: root.prev-hotkey-label },
+                            { slot: "next", title: "Следующий трек", label: root.next-hotkey-label },
+                        ] : HorizontalLayout {
+                            spacing: 8px;
+                            alignment: space-between;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: row.title;
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 5px;
+                                Rectangle {
+                                    height: 26px;
+                                    min-width: pop-hk-txt.preferred-width + 20px;
+                                    border-radius: 13px;
+                                    background: root.recording-hotkey-slot == row.slot
+                                        ? Theme.accent-soft
+                                        : (pop-hk-ta.has-hover ? Theme.surface-control-hover : Theme.surface-control);
+                                    border-width: 1px;
+                                    border-color: root.recording-hotkey-slot == row.slot
+                                        ? Theme.accent
+                                        : (pop-hk-ta.has-hover ? Theme.border-strong : Theme.border-default);
+                                    animate background { duration: Theme.dur-hover; easing: ease-out; }
+
+                                    pop-hk-txt := Text {
+                                        text: root.recording-hotkey-slot == row.slot
+                                            ? (root.recording-hotkey-label != "" ? root.recording-hotkey-label : "Нажмите…")
+                                            : row.label;
+                                        color: root.recording-hotkey-slot == row.slot ? Theme.accent-hover : Theme.text-primary;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+
+                                    pop-hk-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.toggle-record-hotkey(row.slot); }
+                                    }
+                                }
+
+                                if row.label != "Не задано" && root.recording-hotkey-slot != row.slot : Rectangle {
+                                    width: 26px;
+                                    height: 26px;
+                                    border-radius: 13px;
+                                    background: pop-clr-ta.has-hover ? Theme.surface-control-hover : Theme.surface-control;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    VecIcon {
+                                        x: 8px; y: 8px;
+                                        commands: Icons.win-close;
+                                        icon-size: 10px;
+                                        stroke-color: Theme.text-secondary;
+                                    }
+                                    pop-clr-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.clear-hotkey(row.slot); }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

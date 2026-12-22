@@ -826,7 +826,7 @@ fn load_image_from_path(path: &Path) -> Option<(Image, Image, (u8, u8, u8))> {
 struct ImageCache {
     entries: HashMap<String, (Image, Image, (u8, u8, u8))>,
     order: Vec<String>,
-    inflight: HashSet<String>,
+    inflight: HashMap<String, Instant>,
 }
 
 impl ImageCache {
@@ -834,8 +834,18 @@ impl ImageCache {
         Self {
             entries: HashMap::new(),
             order: Vec::new(),
-            inflight: HashSet::new(),
+            inflight: HashMap::new(),
         }
+    }
+
+    fn is_inflight(&mut self, key: &str) -> bool {
+        if let Some(ts) = self.inflight.get(key) {
+            if ts.elapsed() < Duration::from_secs(15) {
+                return true;
+            }
+            self.inflight.remove(key);
+        }
+        false
     }
 
     fn insert(&mut self, key: String, val: (Image, Image, (u8, u8, u8))) {
@@ -901,6 +911,8 @@ struct AppState {
     yandex_token: String,
     play_gen: Arc<AtomicU64>,
     active_is_fck_replacement: bool,
+    active_fck_url: Option<String>,
+    fck_mirror_tried_for_current: bool,
     fck_failed_for_current: bool,
     mp3_fallback_tried_for_current: bool,
     audio: AudioEngine,
@@ -915,6 +927,8 @@ struct AppState {
     current_key: Option<String>,
     current_lyrics: LyricsPayload,
     lyrics_track_key: Option<String>,
+    lyrics_model: Rc<VecModel<LyricLine>>,
+    home_lyrics_model: Rc<VecModel<LyricLine>>,
     lyrics_loading: bool,
     lyrics_status: String,
     active_stream_buf: Option<Arc<StreamBuffer>>,
@@ -1021,6 +1035,7 @@ impl AppState {
             liked: disp.liked,
             disliked: disp.disliked,
             explicit: disp.explicit,
+            fck_replaced: self.sources.is_fck_processed(t),
             genre: SharedString::from(disp.genre.as_str()),
             region: SharedString::from(disp.region.as_str()),
             album: SharedString::from(disp.album.as_str()),
@@ -1377,7 +1392,7 @@ impl AppState {
         liked
     }
 
-    fn build_lyrics_model(&self) -> (ModelRc<LyricLine>, ModelRc<LyricLine>, ModelRc<SharedString>, i32) {
+    fn sync_lyrics_models(&self, ui: &MainWindow, update_plain: bool) {
         let now_ms = self.audio.position_ms().saturating_add(60);
         let mut out_active_idx = 0i32;
         let (synced, home_synced) = if self.current_lyrics.has_synced {
@@ -1428,19 +1443,19 @@ impl AppState {
             (Vec::new(), Vec::new())
         };
 
-        let plain: Vec<SharedString> = self
-            .current_lyrics
-            .plain_lines
-            .iter()
-            .map(|s| SharedString::from(s.as_str()))
-            .collect();
+        update_lyric_vec_model(&self.lyrics_model, synced);
+        update_lyric_vec_model(&self.home_lyrics_model, home_synced);
+        ui.set_active_lyric_index(out_active_idx);
 
-        (
-            ModelRc::new(VecModel::from(synced)),
-            ModelRc::new(VecModel::from(home_synced)),
-            ModelRc::new(VecModel::from(plain)),
-            out_active_idx,
-        )
+        if update_plain {
+            let plain: Vec<SharedString> = self
+                .current_lyrics
+                .plain_lines
+                .iter()
+                .map(|s| SharedString::from(s.as_str()))
+                .collect();
+            ui.set_plain_lyrics(ModelRc::new(VecModel::from(plain)));
+        }
     }
 
     fn refresh_ui(&self, ui: &MainWindow) {
@@ -1692,11 +1707,7 @@ impl AppState {
         ui.set_local_tracks(ModelRc::new(VecModel::from(local_items)));
         ui.set_local_has_more(total_local > self.local_limit);
 
-        let (synced, home_synced, plain, active_lyric_idx) = self.build_lyrics_model();
-        ui.set_lyrics(synced);
-        ui.set_home_lyrics(home_synced);
-        ui.set_plain_lyrics(plain);
-        ui.set_active_lyric_index(active_lyric_idx);
+        self.sync_lyrics_models(ui, true);
 
         ui.set_artist_view_name(SharedString::from(self.artist_page.name.as_str()));
         ui.set_artist_view_genre(SharedString::from(self.artist_page.genre.as_str()));
@@ -1800,7 +1811,7 @@ impl AppState {
     }
 
     fn queue_cover_key(&mut self, key: String, url: String, out: &mut Vec<(String, String)>) {
-        if key.is_empty() || self.images.get(&key).is_some() || self.images.inflight.contains(&key) {
+        if key.is_empty() || self.images.get(&key).is_some() || self.images.is_inflight(&key) {
             return;
         }
         let cached_path = self.cache.cover_path(&key);
@@ -1809,9 +1820,10 @@ impl AppState {
                 self.images.insert(key, loaded);
                 return;
             }
+            let _ = fs::remove_file(&cached_path);
         }
         if !url.is_empty() {
-            self.images.inflight.insert(key.clone());
+            self.images.inflight.insert(key.clone(), Instant::now());
             out.push((key, url));
         }
     }
@@ -2239,6 +2251,27 @@ struct AuthResultMsg {
     res: Result<yandex::AccountInfo, TokenCheckError>,
 }
 
+fn update_lyric_vec_model(model: &Rc<VecModel<LyricLine>>, new_items: Vec<LyricLine>) {
+    if slint::Model::row_count(model.as_ref()) == new_items.len() {
+        for (i, item) in new_items.into_iter().enumerate() {
+            let changed = match slint::Model::row_data(model.as_ref(), i) {
+                Some(old) => {
+                    old.state != item.state
+                        || (old.fill - item.fill).abs() > 0.002
+                        || old.time_secs != item.time_secs
+                        || old.text != item.text
+                }
+                None => true,
+            };
+            if changed {
+                slint::Model::set_row_data(model.as_ref(), i, item);
+            }
+        }
+    } else {
+        model.set_vec(new_items);
+    }
+}
+
 fn show_toast(ui: &MainWindow, timer: &Timer, msg: &str, has_undo: bool) {
     ui.set_toast_text(SharedString::from(msg));
     ui.set_toast_has_undo(has_undo);
@@ -2333,6 +2366,8 @@ fn start_playing_track(
         s.is_buffering = buffering_now;
         s.buffering_started_at = buffering_now.then(Instant::now);
         s.active_is_fck_replacement = false;
+        s.active_fck_url = None;
+        s.fck_mirror_tried_for_current = false;
         s.fck_failed_for_current = false;
         s.mp3_fallback_tried_for_current = false;
         s.last_elapsed_secs_before_switch = prev_elapsed;
@@ -2429,7 +2464,11 @@ fn start_playing_track(
         };
         if let Some(url) = sources.fck_replacement(&track.source_id) {
             let ext = infer_audio_ext_from_url(&url);
-            st.borrow_mut().active_is_fck_replacement = true;
+            {
+                let mut s = st.borrow_mut();
+                s.active_is_fck_replacement = true;
+                s.active_fck_url = Some(url.clone());
+            }
             begin_remote_stream(st, ui, track.key.clone(), url, ext, false);
         } else if let Some(cp) = cached_path {
             let ext = path_ext(&cp).unwrap_or_else(|| track.codec.clone());
@@ -2672,14 +2711,18 @@ fn trigger_lyrics_fetch(st: &Rc<RefCell<AppState>>, _ui: &MainWindow, track: &Tr
             }
         }
         if let Some(cached) = s.db.get_cached_lyrics(&pair) {
+            let has_synced = cached.has_synced;
             s.current_lyrics = cached;
             s.lyrics_loading = false;
             s.lyrics_status.clear();
-            return;
+            if has_synced {
+                return;
+            }
+        } else {
+            s.current_lyrics = LyricsPayload::default();
+            s.lyrics_loading = true;
+            s.lyrics_status.clear();
         }
-        s.current_lyrics = LyricsPayload::default();
-        s.lyrics_loading = true;
-        s.lyrics_status.clear();
     }
 
     let req_gen = st.borrow().lyrics_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2978,6 +3021,8 @@ fn main() -> Result<(), slint::PlatformError> {
         yandex_token,
         play_gen: Arc::new(AtomicU64::new(0)),
         active_is_fck_replacement: false,
+        active_fck_url: None,
+        fck_mirror_tried_for_current: false,
         fck_failed_for_current: false,
         mp3_fallback_tried_for_current: false,
         audio,
@@ -2992,6 +3037,8 @@ fn main() -> Result<(), slint::PlatformError> {
         current_key: restored_current_key,
         current_lyrics: LyricsPayload::default(),
         lyrics_track_key: None,
+        lyrics_model: Rc::new(VecModel::default()),
+        home_lyrics_model: Rc::new(VecModel::default()),
         lyrics_loading: false,
         lyrics_status: String::new(),
         active_stream_buf: None,
@@ -3070,6 +3117,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ];
     ui.set_wave_categories_row1(ModelRc::new(VecModel::from(wave_row1)));
     ui.set_wave_categories_row2(ModelRc::new(VecModel::from(wave_row2)));
+    ui.set_lyrics(ModelRc::from(state.borrow().lyrics_model.clone()));
+    ui.set_home_lyrics(ModelRc::from(state.borrow().home_lyrics_model.clone()));
     ui.global::<Theme>().set_reduced_motion(saved_reduced);
 
     {
@@ -3287,6 +3336,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 s.window_focused = now_focused;
             }
+            if regained_focus {
+                st.borrow_mut().ensure_covers_loaded(w.as_weak(), &st);
+            }
             let mut dirty = regained_focus;
 
             let mut ended_auto = false;
@@ -3345,6 +3397,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     AudioEvent::Error { track_key, message } => {
                         enum FallbackKind {
+                            FckMirror(String),
                             FckToOriginal(String),
                             RetryMp3(String),
                             Fail,
@@ -3366,7 +3419,30 @@ fn main() -> Result<(), slint::PlatformError> {
                                     t.cached = false;
                                 }
                             }
-                            if s.active_is_fck_replacement && !s.fck_failed_for_current {
+                            if s.active_is_fck_replacement && !s.fck_mirror_tried_for_current {
+                                s.fck_mirror_tried_for_current = true;
+                                if let Some(mirror) = s
+                                    .active_fck_url
+                                    .as_deref()
+                                    .and_then(fckcensor::jsdelivr_mirror_url)
+                                {
+                                    s.active_fck_url = Some(mirror.clone());
+                                    s.is_buffering = true;
+                                    s.buffering_started_at = Some(Instant::now());
+                                    FallbackKind::FckMirror(mirror)
+                                } else if !s.fck_failed_for_current {
+                                    s.fck_failed_for_current = true;
+                                    s.active_is_fck_replacement = false;
+                                    s.is_buffering = true;
+                                    s.buffering_started_at = Some(Instant::now());
+                                    match s.tracks.get(&track_key).map(|t| t.source_id.clone()) {
+                                        Some(sid) if !sid.is_empty() => FallbackKind::FckToOriginal(sid),
+                                        _ => FallbackKind::Fail,
+                                    }
+                                } else {
+                                    FallbackKind::Fail
+                                }
+                            } else if s.active_is_fck_replacement && !s.fck_failed_for_current {
                                 s.fck_failed_for_current = true;
                                 s.active_is_fck_replacement = false;
                                 s.is_buffering = true;
@@ -3409,6 +3485,10 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                         };
                         match kind {
+                            FallbackKind::FckMirror(mirror_url) => {
+                                let ext = infer_audio_ext_from_url(&mirror_url);
+                                begin_remote_stream(&st, &w, track_key.clone(), mirror_url, ext, false);
+                            }
                             FallbackKind::FckToOriginal(sid) => {
                                 show_toast(&w, &tt, "Подмена FckCensor недоступна — включаю оригинал", false);
                                 let (client, rt, pg) = {
@@ -3514,6 +3594,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         dirty = true;
                         continue;
                     }
+                    let _ = fs::remove_file(&p);
                 }
                 st.borrow_mut().images.inflight.remove(&k);
             }
@@ -3735,21 +3816,30 @@ fn main() -> Result<(), slint::PlatformError> {
                     s.lyrics_loading = false;
                     match res {
                         Ok(Some(payload)) => {
-                            if let Some(t) = s.tracks.get(&track_key).cloned() {
-                                let (disp, _) = s.sources.display_track(&t);
-                                let pk = canonical_pair_key(&disp.title, &disp.artist);
-                                s.db.save_cached_lyrics(&pk, &payload);
+                            let should_apply = payload.has_synced
+                                || (!s.current_lyrics.has_synced
+                                    && s.current_lyrics.plain_lines.is_empty());
+                            if should_apply {
+                                if let Some(t) = s.tracks.get(&track_key).cloned() {
+                                    let (disp, _) = s.sources.display_track(&t);
+                                    let pk = canonical_pair_key(&disp.title, &disp.artist);
+                                    s.db.save_cached_lyrics(&pk, &payload);
+                                }
+                                s.current_lyrics = payload;
+                                s.lyrics_status.clear();
                             }
-                            s.current_lyrics = payload;
-                            s.lyrics_status.clear();
                         }
                         Ok(None) => {
-                            s.current_lyrics = LyricsPayload::default();
-                            s.lyrics_status = "Текст для этого трека не найден".to_string();
+                            if !s.current_lyrics.has_synced && s.current_lyrics.plain_lines.is_empty() {
+                                s.current_lyrics = LyricsPayload::default();
+                                s.lyrics_status = "Текст для этого трека не найден".to_string();
+                            }
                         }
                         Err(e) => {
-                            s.current_lyrics = LyricsPayload::default();
-                            s.lyrics_status = format!("Не удалось загрузить текст: {}", e);
+                            if !s.current_lyrics.has_synced && s.current_lyrics.plain_lines.is_empty() {
+                                s.current_lyrics = LyricsPayload::default();
+                                s.lyrics_status = format!("Не удалось загрузить текст: {}", e);
+                            }
                         }
                     }
                     dirty = true;
@@ -4278,10 +4368,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let pos_ms = s.audio.position_ms();
                 w.set_progress((pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0));
                 w.set_current_time(SharedString::from(format_time((pos_ms / 1000) as i32)));
-                let (synced, home_synced, _, active_idx) = s.build_lyrics_model();
-                w.set_lyrics(synced);
-                w.set_home_lyrics(home_synced);
-                w.set_active_lyric_index(active_idx);
+                s.sync_lyrics_models(&w, false);
             }
         });
     }
@@ -5577,7 +5664,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             let payload = serde_json::json!({
                 "app": "FckYandex",
-                "version": "2.4.7",
+                "version": "2.6.3",
                 "count": snapshot.len(),
                 "tracks": snapshot,
             });
@@ -5927,15 +6014,23 @@ fn main() -> Result<(), slint::PlatformError> {
         let st = Rc::clone(&state);
         let ui_w = ui.as_weak();
         ui.on_ensure_current_lyrics(move || {
-            let cur = st.borrow().current_track().cloned();
-            if let (Some(w), Some(tr)) = (ui_w.upgrade(), cur) {
-                trigger_lyrics_fetch(&st, &w, &tr);
+            let (cur, already_checked) = {
                 let s = st.borrow();
-                let (lyr, home_lyr, plain, active_idx) = s.build_lyrics_model();
-                w.set_lyrics(lyr);
-                w.set_home_lyrics(home_lyr);
-                w.set_plain_lyrics(plain);
-                w.set_active_lyric_index(active_idx);
+                let tr = s.current_track().cloned();
+                let done = tr
+                    .as_ref()
+                    .map(|t| {
+                        s.lyrics_track_key.as_deref() == Some(t.key.as_str()) && !s.lyrics_loading
+                    })
+                    .unwrap_or(false);
+                (tr, done)
+            };
+            if let (Some(w), Some(tr)) = (ui_w.upgrade(), cur) {
+                if !already_checked {
+                    trigger_lyrics_fetch(&st, &w, &tr);
+                }
+                let s = st.borrow();
+                s.sync_lyrics_models(&w, true);
                 s.refresh_ui(&w);
             }
         });

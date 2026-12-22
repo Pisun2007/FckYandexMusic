@@ -21,6 +21,7 @@ export struct TrackItem {
     liked: bool,
     disliked: bool,
     explicit: bool,
+    fck-replaced: bool,
     genre: string,
     region: string,
     album: string,
@@ -722,6 +723,22 @@ export component TrackRowCard inherits Rectangle {
                         font-weight: 500;
                     }
                 }
+            }
+        }
+
+        if root.track.fck-replaced : Rectangle {
+            width: 22px;
+            height: 22px;
+            y: (parent.height - self.height) / 2;
+            horizontal-stretch: 0;
+            background: transparent;
+            VecIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                commands: Icons.fck-censor;
+                icon-size: 14px;
+                stroke-w: 1.75px;
+                stroke-color: Theme.text-secondary;
             }
         }
 

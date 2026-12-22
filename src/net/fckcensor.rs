@@ -156,6 +156,31 @@ impl FckCensorData {
         self.replacements.get(track_id).cloned()
     }
 
+    pub fn is_track_processed(&self, track_id: &str, album_id: &str) -> bool {
+        if !self.loaded || track_id.is_empty() {
+            return false;
+        }
+        if self.replacements.contains_key(track_id) {
+            return true;
+        }
+        if let Some(sp) = self.tracks.get(track_id) {
+            if !sp.is_empty() {
+                return true;
+            }
+        }
+        if !album_id.is_empty() {
+            if let Some(al) = self.albums.get(album_id) {
+                if al.title.is_some()
+                    || al.cover_uri.is_some()
+                    || (al.replace_artists_in_album_volumes && !al.artists.is_empty())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn replacement_count(&self) -> usize {
         self.replacements.len()
     }
@@ -306,6 +331,17 @@ pub async fn fetch_and_parse(http: &Client) -> Result<(FckCensorData, String), S
         "Не удалось загрузить список FckCensor ({})",
         errors.join("; ")
     ))
+}
+
+pub fn jsdelivr_mirror_url(url: &str) -> Option<String> {
+    let u = url.trim();
+    if let Some(rest) = u.strip_prefix("https://raw.githubusercontent.com/Hazzz895/FckCensorData/refs/heads/main/") {
+        return Some(format!("https://cdn.jsdelivr.net/gh/Hazzz895/FckCensorData@main/{}", rest));
+    }
+    if let Some(rest) = u.strip_prefix("https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/") {
+        return Some(format!("https://cdn.jsdelivr.net/gh/Hazzz895/FckCensorData@main/{}", rest));
+    }
+    None
 }
 
 pub fn cache_file_path() -> PathBuf {

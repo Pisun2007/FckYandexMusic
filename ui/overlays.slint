@@ -131,18 +131,40 @@ export component BottomPlayerBar inherits Rectangle {
                         alignment: center;
                         spacing: 3px;
 
-                        Text {
+                        HorizontalLayout {
                             width: 100%;
-                            text: root.track.title;
-                            color: bar-title-ta.has-hover ? #ffffff : Theme.text-primary;
-                            font-family: Theme.font-sans;
-                            font-size: 14.5px;
-                            font-weight: 600;
-                            overflow: elide;
+                            spacing: 6px;
+                            alignment: start;
 
-                            bar-title-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.open-album(); }
+                            Text {
+                                min-width: 0px;
+                                text: root.track.title;
+                                color: bar-title-ta.has-hover ? #ffffff : Theme.text-primary;
+                                font-family: Theme.font-sans;
+                                font-size: 14.5px;
+                                font-weight: 600;
+                                overflow: elide;
+
+                                bar-title-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-album(); }
+                                }
+                            }
+
+                            if root.track.fck-replaced : Rectangle {
+                                width: 16px;
+                                height: 16px;
+                                y: (parent.height - self.height) / 2;
+                                horizontal-stretch: 0;
+                                background: transparent;
+                                VecIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    commands: Icons.fck-censor;
+                                    icon-size: 14px;
+                                    stroke-w: 1.75px;
+                                    stroke-color: Theme.text-secondary;
+                                }
                             }
                         }
                         ArtistLinks {
@@ -856,7 +878,7 @@ export component FullscreenOverlay inherits Rectangle {
             Rectangle { height: 8px; background: transparent; }
 
             if root.lyrics-loading : Text {
-                text: "Загружаю текст из LRCLIB…";
+                text: "Загружаю текст…";
                 color: Theme.text-secondary;
                 font-size: Theme.text-body;
                 horizontal-alignment: center;
@@ -1127,37 +1149,22 @@ export component FullscreenOverlay inherits Rectangle {
                     horizontal-alignment: left;
                 }
 
-                if !root.lyrics-loading && root.lyrics.length == 0 : VerticalLayout {
+                if !root.lyrics-loading && root.lyrics.length == 0 && root.plain-lyrics.length == 0 : Text {
+                    text: root.lyrics-status != "" ? root.lyrics-status : "Текст для этого трека не найден";
+                    color: Theme.text-secondary;
+                    font-size: Theme.text-title;
+                    wrap: word-wrap;
+                }
+
+                if !root.lyrics-loading && root.lyrics.length == 0 && root.plain-lyrics.length > 0 : VerticalLayout {
                     spacing: 12px;
-                    alignment: center;
-                    Text {
-                        text: root.lyrics-status != "" ? root.lyrics-status : "Синхронный текст для этого трека не найден";
-                        color: Theme.text-secondary;
-                        font-size: Theme.text-title;
+                    for pl in root.plain-lyrics : Text {
+                        text: pl;
+                        color: Theme.text-primary;
+                        font-family: Theme.font-sans;
+                        font-size: 20px;
+                        font-weight: 500;
                         wrap: word-wrap;
-                    }
-                    if root.plain-lyrics.length > 0 : HorizontalLayout {
-                        alignment: start;
-                        Rectangle {
-                            height: 34px;
-                            min-width: open-plain-txt.preferred-width + 28px;
-                            border-radius: 17px;
-                            background: Theme.surface-control;
-                            border-width: 1px;
-                            border-color: Theme.border-default;
-                            open-plain-txt := Text {
-                                text: "Открыть обычный текст";
-                                color: Theme.text-primary;
-                                font-size: Theme.text-caption;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                            TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.mode = 1; }
-                            }
-                        }
                     }
                 }
 
@@ -1720,6 +1727,20 @@ export component TrackInfoModal inherits Rectangle {
                         spacing: 6px;
                         alignment: start;
 
+                        if root.track.fck-replaced : Rectangle {
+                            height: 20px;
+                            width: fck-txt.preferred-width + 14px;
+                            border-radius: 10px;
+                            background: #ffffff1c;
+                            fck-txt := Text {
+                                text: "FckCensor";
+                                color: Theme.text-primary;
+                                font-size: 10.5px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
                         if root.track.liked : Rectangle {
                             height: 20px;
                             width: lk-txt.preferred-width + 14px;
@@ -1839,7 +1860,7 @@ export component AuthGate inherits Rectangle {
     in property <bool> checking: false;
     in property <string> error-text: "";
     in property <bool> allow-offline: false;
-    in property <string> version-label: "v2.4.7";
+    in property <string> version-label: "v2.6.3";
 
     callback submit(string);
     callback retry();

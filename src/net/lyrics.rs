@@ -1,7 +1,41 @@
+use std::sync::{Mutex, OnceLock};
+
 use reqwest::Client;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::models::{is_paywall_lyrics, strip_ru_translation, LyricEntry, LyricsPayload, WordTiming};
+
+static ZVUK_SESSION: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+static ZVUK_NO_REDIRECT_CLIENT: OnceLock<Client> = OnceLock::new();
+
+fn zvuk_http_client() -> &'static Client {
+    ZVUK_NO_REDIRECT_CLIENT.get_or_init(|| {
+        Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10))
+            .connect_timeout(std::time::Duration::from_secs(6))
+            .build()
+            .expect("zvuk http client")
+    })
+}
+
+fn collect_set_cookies(resp: &reqwest::Response, existing: &str) -> String {
+    let mut parts: Vec<String> = existing
+        .split(';')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+        if let Ok(s) = val.to_str() {
+            if let Some(pair) = s.split(';').next().map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                let name = pair.split('=').next().unwrap_or("");
+                parts.retain(|p| p.split('=').next().unwrap_or("") != name);
+                parts.push(pair.to_string());
+            }
+        }
+    }
+    parts.join("; ")
+}
 
 pub async fn fetch_lyrics(
     http: &Client,
@@ -32,106 +66,42 @@ pub async fn fetch_lyrics(
     if !bare_title.is_empty() && !title_candidates.contains(&bare_title.as_str()) {
         title_candidates.push(bare_title.as_str());
     }
-    for cand_title in &title_candidates {
-        for cand_artist in &artist_candidates {
-            if !cand_title.is_empty() && !cand_artist.is_empty() {
-                let mut req = http.get("https://lrclib.net/api/get").query(&[
-                    ("track_name", *cand_title),
-                    ("artist_name", *cand_artist),
-                ]);
-                if duration_secs > 0 {
-                    req = req.query(&[("duration", &duration_secs.to_string())]);
-                }
-                if let Ok(resp) = req.send().await {
-                    if resp.status().is_success() {
-                        if let Ok(val) = resp.json::<Value>().await {
-                            if let Some(payload) = parse_lrclib_object(&val, duration_secs) {
-                                return Ok(Some(payload));
-                            }
-                        }
-                    }
-                }
-            }
+    let (lrc_res, zvuk_res) = tokio::join!(
+        fetch_lrclib_lyrics(
+            http,
+            &title_candidates,
+            &artist_candidates,
+            &bare_title,
+            &primary_artist,
+            artist,
+            &clean_title,
+            duration_secs,
+        ),
+        fetch_zvuk_lyrics(&title_candidates, &primary_artist, duration_secs)
+    );
+
+    if let Some(p) = lrc_res.as_ref().filter(|p| p.has_synced) {
+        return Ok(Some(p.clone()));
+    }
+    if let Ok(Some(p)) = zvuk_res.as_ref() {
+        if p.has_synced {
+            return Ok(Some(p.clone()));
         }
     }
-
-    let mut best_plain_lrclib: Option<LyricsPayload> = None;
-    let title_norm = crate::models::normalize_text(&bare_title);
-    let artist_norm = crate::models::normalize_text(&primary_artist);
-    for cand_title in &title_candidates {
-        if cand_title.is_empty() || primary_artist.is_empty() {
-            continue;
-        }
-        if let Ok(resp) = http
-            .get("https://lrclib.net/api/search")
-            .query(&[
-                ("track_name", *cand_title),
-                ("artist_name", primary_artist.as_str()),
-            ])
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(val) = resp.json::<Value>().await {
-                    if let Some(arr) = val.as_array() {
-                        if let Some(p) = pick_best_lrclib_item(arr, &title_norm, &artist_norm, duration_secs, &mut best_plain_lrclib) {
-                            return Ok(Some(p));
-                        }
-                    }
-                }
-            }
-        }
+    if let Some(p) = lrc_res {
+        return Ok(Some(p));
     }
-
-    let mut queries = vec![format!("{} {}", artist, clean_title)];
-    if !primary_artist.is_empty() && primary_artist != artist {
-        queries.push(format!("{} {}", primary_artist, clean_title));
-    }
-    if !bare_title.is_empty() && bare_title != clean_title {
-        queries.push(format!("{} {}", primary_artist, bare_title));
-    }
-
-    for q in &queries {
-        let q = q.trim();
-        if q.is_empty() {
-            continue;
-        }
-        let Ok(resp) = http
-            .get("https://lrclib.net/api/search")
-            .query(&[("q", q)])
-            .send()
-            .await
-        else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(val) = resp.json::<Value>().await else {
-            continue;
-        };
-        let Some(arr) = val.as_array() else {
-            continue;
-        };
-
-        if let Some(p) = pick_best_lrclib_item(arr, &title_norm, &artist_norm, duration_secs, &mut best_plain_lrclib) {
-            return Ok(Some(p));
-        }
-    }
-
-    if best_plain_lrclib.is_some() {
-        return Ok(best_plain_lrclib);
+    if let Ok(Some(p)) = zvuk_res {
+        return Ok(Some(p));
     }
 
     for cand_title in &title_candidates {
-        for cand_artist in &artist_candidates {
-            if let Ok(Some(genius_plain)) = fetch_genius_lyrics(http, cand_title, cand_artist).await {
-                return Ok(Some(LyricsPayload {
-                    has_synced: false,
-                    lines: Vec::new(),
-                    plain_lines: genius_plain,
-                }));
-            }
+        if let Ok(Some(lirik_plain)) = fetch_lirik_web_id(http, cand_title, &primary_artist).await {
+            return Ok(Some(LyricsPayload {
+                has_synced: false,
+                lines: Vec::new(),
+                plain_lines: lirik_plain,
+            }));
         }
     }
 
@@ -146,6 +116,90 @@ pub async fn fetch_lyrics(
     }
 
     Ok(None)
+}
+
+async fn fetch_lrclib_lyrics(
+    http: &Client,
+    title_candidates: &[&str],
+    artist_candidates: &[&str],
+    bare_title: &str,
+    primary_artist: &str,
+    artist: &str,
+    clean_title: &str,
+    duration_secs: i32,
+) -> Option<LyricsPayload> {
+    if let Some(&cand_title) = title_candidates.first() {
+        if let Some(&cand_artist) = artist_candidates.first() {
+            if !cand_title.is_empty() && !cand_artist.is_empty() {
+                let mut req = http.get("https://lrclib.net/api/get").query(&[
+                    ("track_name", cand_title),
+                    ("artist_name", cand_artist),
+                ]);
+                if duration_secs > 0 {
+                    req = req.query(&[("duration", &duration_secs.to_string())]);
+                }
+                if let Ok(resp) = req.send().await {
+                    if resp.status().is_success() {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            if let Some(payload) = parse_lrclib_object(&val, duration_secs) {
+                                return Some(payload);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut best_plain_lrclib: Option<LyricsPayload> = None;
+    let title_norm = crate::models::normalize_text(bare_title);
+    let artist_norm = crate::models::normalize_text(primary_artist);
+    for cand_title in title_candidates.iter().take(2) {
+        if cand_title.is_empty() || primary_artist.is_empty() {
+            continue;
+        }
+        if let Ok(resp) = http
+            .get("https://lrclib.net/api/search")
+            .query(&[
+                ("track_name", *cand_title),
+                ("artist_name", primary_artist),
+            ])
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(arr) = val.as_array() {
+                        if let Some(p) = pick_best_lrclib_item(arr, &title_norm, &artist_norm, duration_secs, &mut best_plain_lrclib) {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let q = if !primary_artist.is_empty() {
+        format!("{} {}", primary_artist, bare_title)
+    } else {
+        format!("{} {}", artist, clean_title)
+    };
+    let q = q.trim();
+    if !q.is_empty() {
+        if let Ok(resp) = http.get("https://lrclib.net/api/search").query(&[("q", q)]).send().await {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(arr) = val.as_array() {
+                        if let Some(p) = pick_best_lrclib_item(arr, &title_norm, &artist_norm, duration_secs, &mut best_plain_lrclib) {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    best_plain_lrclib
 }
 
 fn pick_best_lrclib_item(
@@ -244,6 +298,368 @@ fn clean_artist_noise(artist: &str) -> String {
     s
 }
 
+fn fold_ru_yo(s: &str) -> String {
+    crate::models::normalize_text(s).replace('ё', "е")
+}
+
+async fn get_zvuk_guest_session(force_refresh: bool) -> Option<(String, String)> {
+    let lock = ZVUK_SESSION.get_or_init(|| Mutex::new(None));
+    if !force_refresh {
+        if let Some(pair) = lock.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            if !pair.0.is_empty() {
+                return Some(pair);
+            }
+        }
+    }
+    let client = zvuk_http_client();
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    let mut cookies = String::new();
+    let mut url = "https://zvuk.com/api/tiny/profile".to_string();
+    for _ in 0..4 {
+        let mut req = client.get(&url).header("User-Agent", ua);
+        if !cookies.is_empty() {
+            req = req.header("Cookie", &cookies);
+        }
+        let resp = req.send().await.ok()?;
+        cookies = collect_set_cookies(&resp, &cookies);
+        let status = resp.status();
+        if status.is_redirection() {
+            if let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {
+                if loc.starts_with("http://") || loc.starts_with("https://") {
+                    url = loc.to_string();
+                } else if loc.starts_with('/') {
+                    url = format!("https://zvuk.com{}", loc);
+                }
+            }
+            continue;
+        }
+        if !status.is_success() {
+            return None;
+        }
+        let val: Value = resp.json().await.ok()?;
+        let tok = val
+            .get("result")
+            .and_then(|r| r.get("token"))
+            .and_then(|t| t.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let pair = (tok, cookies);
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair.clone());
+        return Some(pair);
+    }
+    None
+}
+
+async fn fetch_zvuk_lyrics(
+    title_candidates: &[&str],
+    primary_artist: &str,
+    duration_secs: i32,
+) -> Result<Option<LyricsPayload>, String> {
+    let (mut token, mut cookies) = match get_zvuk_guest_session(false).await {
+        Some(p) => p,
+        None => return Ok(None),
+    };
+    let client = zvuk_http_client();
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    let want_artist = fold_ru_yo(primary_artist);
+    let mut queries: Vec<String> = Vec::new();
+    if let Some(&first_t) = title_candidates.first() {
+        if !primary_artist.is_empty() && !first_t.trim().is_empty() {
+            queries.push(format!("{} {}", primary_artist.trim(), first_t.trim()));
+        }
+    }
+    for &t in title_candidates {
+        let t = t.trim();
+        if !t.is_empty() && !queries.iter().any(|x| x == t) {
+            queries.push(t.to_string());
+        }
+    }
+
+    let mut matched_ids: Vec<String> = Vec::new();
+    let gql_query = "query search($query: String!, $limit: Int) { search(query: $query) { tracks(limit: $limit) { items { id title artists { title } } } } }";
+    for q in &queries {
+        let want_title = fold_ru_yo(title_candidates.first().copied().unwrap_or(q));
+        let body = json!({
+            "operationName": "search",
+            "variables": { "query": q, "limit": 10 },
+            "query": gql_query
+        });
+        let mut req = client
+            .post("https://zvuk.com/api/v1/graphql")
+            .header("User-Agent", ua)
+            .header("x-auth-token", &token)
+            .json(&body);
+        if !cookies.is_empty() {
+            req = req.header("Cookie", &cookies);
+        }
+        let mut resp = match req.send().await {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        cookies = collect_set_cookies(&resp, &cookies);
+        if resp.status().is_redirection()
+            || resp.status().as_u16() == 401
+            || resp.status().as_u16() == 403
+        {
+            if let Some((fresh_tok, fresh_ck)) = get_zvuk_guest_session(true).await {
+                token = fresh_tok;
+                cookies = fresh_ck;
+                let mut r2 = client
+                    .post("https://zvuk.com/api/v1/graphql")
+                    .header("User-Agent", ua)
+                    .header("x-auth-token", &token)
+                    .json(&body);
+                if !cookies.is_empty() {
+                    r2 = r2.header("Cookie", &cookies);
+                }
+                if let Ok(ok_r) = r2.send().await {
+                    resp = ok_r;
+                }
+            }
+        }
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            continue;
+        };
+        let Some(items) = val
+            .get("data")
+            .and_then(|d| d.get("search"))
+            .and_then(|s| s.get("tracks"))
+            .and_then(|t| t.get("items"))
+            .and_then(|c| c.as_array())
+        else {
+            continue;
+        };
+        for item in items {
+            let tid = match item.get("id") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => continue,
+            };
+            if tid.is_empty() || matched_ids.contains(&tid) {
+                continue;
+            }
+            let ht = fold_ru_yo(item.get("title").and_then(|v| v.as_str()).unwrap_or(""));
+            let ha: String = item
+                .get("artists")
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.get("title").and_then(|v| v.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            let ha_norm = fold_ru_yo(&ha);
+            let title_ok = !want_title.is_empty()
+                && (ht == want_title || ht.contains(&want_title) || want_title.contains(&ht));
+            let artist_ok = want_artist.is_empty()
+                || ha_norm.contains(&want_artist)
+                || want_artist.contains(&ha_norm);
+            if title_ok && artist_ok {
+                matched_ids.push(tid);
+                if matched_ids.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        if !matched_ids.is_empty() {
+            break;
+        }
+    }
+
+    let mut plain_fallback: Option<LyricsPayload> = None;
+    for track_id in matched_ids {
+        let mut req = client
+            .get("https://zvuk.com/api/tiny/lyrics")
+            .query(&[("track_id", track_id.as_str())])
+            .header("User-Agent", ua)
+            .header("x-auth-token", &token);
+        if !cookies.is_empty() {
+            req = req.header("Cookie", &cookies);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            continue;
+        };
+        let Some(res) = val.get("result") else {
+            continue;
+        };
+        let raw = res
+            .get("lyrics")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if raw.is_empty() || is_paywall_lyrics(raw) {
+            continue;
+        }
+        let ltype = res.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if ltype == "subtitle" || raw.contains('[') {
+            let parsed = parse_lrc(raw, duration_secs);
+            if !parsed.is_empty() {
+                let plain_lines = parsed.iter().map(|l| l.text.clone()).collect();
+                return Ok(Some(LyricsPayload {
+                    has_synced: true,
+                    lines: parsed,
+                    plain_lines,
+                }));
+            }
+        }
+        let plain_lines: Vec<String> = raw
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if !plain_lines.is_empty() && plain_fallback.is_none() {
+            plain_fallback = Some(LyricsPayload {
+                has_synced: false,
+                lines: Vec::new(),
+                plain_lines,
+            });
+        }
+    }
+    Ok(plain_fallback)
+}
+
+fn slugify_lirik(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in s.trim().to_lowercase().chars() {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn percent_encode_path_seg(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(b as char),
+            _ => out.push_str(&format!("%{:02x}", b)),
+        }
+    }
+    out
+}
+
+fn parse_lirik_web_id_html(html: &str) -> Option<Vec<String>> {
+    let body_start = html.find("<body")?;
+    let body = &html[body_start..];
+    let end = body.find("<div id=\"konten\">").or_else(|| body.find("<div id='konten'>"))?;
+    let chunk = &body[..end];
+    let p_start = chunk.find("<p>")?;
+    let relevant = &chunk[p_start..];
+    let mut out = Vec::new();
+    for piece in relevant.split("</p>") {
+        let piece = match piece.find("<p") {
+            Some(i) => {
+                let after = &piece[i..];
+                match after.find('>') {
+                    Some(g) => &after[g + 1..],
+                    None => continue,
+                }
+            }
+            None => continue,
+        };
+        let with_nl = piece
+            .replace("<br />", "\n")
+            .replace("<br/>", "\n")
+            .replace("<br>", "\n");
+        let cleaned = decode_html_entities(&strip_html_tags(&with_nl));
+        for line in cleaned.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let low = t.to_lowercase();
+            if low.starts_with("[текст песни") || low.starts_with("lirik lagu ") {
+                continue;
+            }
+            out.push(t.to_string());
+        }
+    }
+    if out.len() >= 3 { Some(out) } else { None }
+}
+
+async fn fetch_lirik_web_id(
+    http: &Client,
+    title: &str,
+    artist: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let a_slug = slugify_lirik(artist);
+    let t_slug = slugify_lirik(title);
+    if a_slug.is_empty() || t_slug.is_empty() {
+        return Ok(None);
+    }
+    let first_ch = a_slug.chars().next().unwrap_or('a');
+    let first_seg = if first_ch.is_ascii_alphabetic() {
+        first_ch.to_string()
+    } else if first_ch.is_ascii_digit() {
+        "0-9".to_string()
+    } else {
+        percent_encode_path_seg(&first_ch.to_string())
+    };
+    let a_enc = percent_encode_path_seg(&a_slug);
+    let t_enc = percent_encode_path_seg(&t_slug);
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    let direct_url = format!(
+        "https://lirik.web.id/{}/{}/lirik-lagu-{}-{}/",
+        first_seg, a_enc, a_enc, t_enc
+    );
+    if let Ok(resp) = http.get(&direct_url).header("User-Agent", ua).send().await {
+        if resp.status().is_success() {
+            if let Ok(html) = resp.text().await {
+                if let Some(lines) = parse_lirik_web_id_html(&html) {
+                    return Ok(Some(lines));
+                }
+            }
+        }
+    }
+
+    let artist_url = format!("https://lirik.web.id/{}/{}/", first_seg, a_enc);
+    if let Ok(resp) = http.get(&artist_url).header("User-Agent", ua).send().await {
+        if resp.status().is_success() {
+            if let Ok(html) = resp.text().await {
+                let prefix = format!("https://lirik.web.id/{}/{}/lirik-lagu-", first_seg, a_enc);
+                let mut rest = html.as_str();
+                while let Some(pos) = rest.find(&prefix) {
+                    let tail = &rest[pos..];
+                    let end = tail.find('"').or_else(|| tail.find('\'')).unwrap_or(tail.len());
+                    let cand_url = &tail[..end];
+                    rest = &tail[end..];
+                    if cand_url.contains(&t_enc) {
+                        if let Ok(pr) = http.get(cand_url).header("User-Agent", ua).send().await {
+                            if pr.status().is_success() {
+                                if let Ok(phtml) = pr.text().await {
+                                    if let Some(lines) = parse_lirik_web_id_html(&phtml) {
+                                        return Ok(Some(lines));
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 async fn fetch_lyrics_ovh(
     http: &Client,
     title: &str,
@@ -293,6 +709,7 @@ fn strip_title_noise(title: &str) -> String {
     s.trim().to_string()
 }
 
+#[allow(dead_code)]
 async fn fetch_genius_lyrics(
     http: &Client,
     title: &str,

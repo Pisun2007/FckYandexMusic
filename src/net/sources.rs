@@ -14,7 +14,7 @@ use crate::fckcensor::{fetch_and_parse, FckCensorData};
 use crate::models::{
     artist_names_norm, canonical_pair_key, dedup_rank, is_wave_track_allowed, Track,
 };
-use crate::yandex::{parse_track, val_to_string, verify_token, AccountInfo, ResolvedStream, TokenCheckError, YandexClient, NO_TOKEN_MESSAGE};
+use crate::yandex::{parse_track, verify_token, AccountInfo, ResolvedStream, TokenCheckError, YandexClient, NO_TOKEN_MESSAGE};
 
 #[derive(Clone)]
 pub struct SourceClient {
@@ -25,12 +25,13 @@ pub struct SourceClient {
     fck_enabled: Arc<AtomicBool>,
     rotor_last_ids: Arc<Mutex<HashMap<String, String>>>,
     rotor_batch_ids: Arc<Mutex<HashMap<String, String>>>,
+    cover_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl SourceClient {
     pub fn new(token: Option<String>) -> Self {
         let http = Client::builder()
-            .user_agent("FckYandex/2.4.7 (Windows desktop player)")
+            .user_agent("FckYandex/2.6.3 (Windows desktop player)")
             .pool_max_idle_per_host(6)
             .pool_idle_timeout(Duration::from_secs(60))
             .timeout(Duration::from_secs(15))
@@ -38,7 +39,7 @@ impl SourceClient {
             .build()
             .expect("reqwest client init");
         let media = Client::builder()
-            .user_agent("FckYandex/2.4.7 (Windows desktop player)")
+            .user_agent("FckYandex/2.6.3 (Windows desktop player)")
             .pool_max_idle_per_host(4)
             .pool_idle_timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(10))
@@ -52,6 +53,7 @@ impl SourceClient {
             fck_enabled: Arc::new(AtomicBool::new(true)),
             rotor_last_ids: Arc::new(Mutex::new(HashMap::new())),
             rotor_batch_ids: Arc::new(Mutex::new(HashMap::new())),
+            cover_sem: Arc::new(tokio::sync::Semaphore::new(6)),
         }
     }
 
@@ -144,6 +146,16 @@ impl SourceClient {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .replacement_url(track_id)
+    }
+
+    pub fn is_fck_processed(&self, track: &Track) -> bool {
+        if !self.fck_enabled() || track.source != "yandex" {
+            return false;
+        }
+        self.fck
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_track_processed(&track.source_id, &track.album_id)
     }
 
     pub fn display_track(&self, track: &Track) -> (Track, bool) {
@@ -243,7 +255,7 @@ impl SourceClient {
             .await;
     }
 
-    async fn rotor_station(&self, station: &str, exclude_keys: &HashSet<String>) -> Result<Vec<Track>, String> {
+    async fn rotor_station(&self, station: &str, exclude_keys: &HashSet<String>, max_extra: usize) -> Result<Vec<Track>, String> {
         let existing = self
             .rotor_last_ids
             .lock()
@@ -258,7 +270,7 @@ impl SourceClient {
                 .insert(station.to_string(), bid.clone());
         }
         let mut last_cursor = existing;
-        for _ in 0..2 {
+        for _ in 0..max_extra {
             let Some(last_id) = batch
                 .tracks
                 .last()
@@ -321,12 +333,13 @@ impl SourceClient {
         used: &mut Vec<String>,
         station: &str,
         exclude_keys: &HashSet<String>,
+        max_extra: usize,
     ) {
         if used.iter().any(|s| s == station) {
             return;
         }
         used.push(station.to_string());
-        match self.rotor_station(station, exclude_keys).await {
+        match self.rotor_station(station, exclude_keys, max_extra).await {
             Ok(items) => self.append_fetched(collected, items),
             Err(e) => errors.push(e),
         }
@@ -394,137 +407,210 @@ impl SourceClient {
                 .await;
         }
 
+        let extra_rounds = if safe_page <= 1 { 0 } else { 1 };
         match category_id {
             "ru-top" => {
                 if safe_page <= 1 {
-                    match self.yandex.chart_tracks("RU").await {
+                    used.push("user:onyourwave".to_string());
+                    let (chart_res, wave_res) = tokio::join!(
+                        self.yandex.chart_tracks("RU"),
+                        self.rotor_station("user:onyourwave", exclude_keys, 0)
+                    );
+                    match chart_res {
                         Ok(items) => self.append_fetched(&mut collected, items),
                         Err(e) => errors.push(e),
                     }
+                    match wave_res {
+                        Ok(items) => self.append_fetched(&mut collected, items),
+                        Err(e) => errors.push(e),
+                    }
+                } else {
+                    self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys, extra_rounds)
+                        .await;
                 }
-                self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
-                    .await;
                 let fresh_cnt = collected.iter().filter(|t| !exclude_keys.contains(&t.key)).count();
-                if fresh_cnt < 10 {
-                    self.add_station(&mut collected, &mut errors, &mut used, "genre:rusrap", exclude_keys)
-                        .await;
-                    self.add_station(&mut collected, &mut errors, &mut used, "genre:ruspop", exclude_keys)
-                        .await;
+                if fresh_cnt < 8 {
+                    used.push("genre:rusrap".to_string());
+                    used.push("genre:ruspop".to_string());
+                    let (r1, r2) = tokio::join!(
+                        self.rotor_station("genre:rusrap", exclude_keys, 0),
+                        self.rotor_station("genre:ruspop", exclude_keys, 0)
+                    );
+                    if let Ok(items) = r1 { self.append_fetched(&mut collected, items); }
+                    if let Ok(items) = r2 { self.append_fetched(&mut collected, items); }
                 }
             }
             "world-top" => {
                 if safe_page <= 1 {
-                    match self.yandex.chart_tracks("US").await {
+                    used.push("user:onyourwave".to_string());
+                    let (chart_res, wave_res) = tokio::join!(
+                        self.yandex.chart_tracks("US"),
+                        self.rotor_station("user:onyourwave", exclude_keys, 0)
+                    );
+                    match chart_res {
                         Ok(items) => self.append_fetched(&mut collected, items),
                         Err(e) => errors.push(e),
                     }
+                    match wave_res {
+                        Ok(items) => self.append_fetched(&mut collected, items),
+                        Err(e) => errors.push(e),
+                    }
+                } else {
+                    self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys, extra_rounds)
+                        .await;
                 }
-                self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
-                    .await;
                 let fresh_cnt = collected.iter().filter(|t| !exclude_keys.contains(&t.key)).count();
-                if fresh_cnt < 10 {
-                    self.add_station(&mut collected, &mut errors, &mut used, "genre:pop", exclude_keys)
+                if fresh_cnt < 8 {
+                    self.add_station(&mut collected, &mut errors, &mut used, "genre:pop", exclude_keys, 0)
                         .await;
                 }
             }
             "happy" => {
-                self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
-                    .await;
-                let fresh_cnt = collected.iter().filter(|t| !exclude_keys.contains(&t.key)).count();
-                if fresh_cnt < 10 {
-                    self.add_station(&mut collected, &mut errors, &mut used, "mood:happy", exclude_keys)
-                        .await;
-                }
-            }
-            "calm" => {
-                self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
-                    .await;
-                let fresh_cnt = collected.iter().filter(|t| !exclude_keys.contains(&t.key)).count();
-                if fresh_cnt < 10 {
-                    self.add_station(&mut collected, &mut errors, &mut used, "mood:calm", exclude_keys)
-                        .await;
-                }
-            }
-            "gaming" => {
-                self.add_station(&mut collected, &mut errors, &mut used, "genre:phonkgenre", exclude_keys)
-                    .await;
-                self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
-                    .await;
-            }
-            "weekly-new" => {
-                match self.yandex.new_release_album_ids("RU").await {
-                    Ok(ids) => {
-                        let offset = ((safe_page - 1) as usize) * 4;
-                        for id in ids.into_iter().skip(offset).take(4) {
-                            match self.yandex.album_with_tracks_raw(&id).await {
-                                Ok(val) => {
-                                    let items = parse_album_volumes(&val);
-                                    self.append_fetched(&mut collected, items);
-                                }
-                                Err(e) => errors.push(e),
-                            }
-                        }
-                    }
+                used.push("user:onyourwave".to_string());
+                used.push("mood:happy".to_string());
+                let (r1, r2) = tokio::join!(
+                    self.rotor_station("user:onyourwave", exclude_keys, extra_rounds),
+                    self.rotor_station("mood:happy", exclude_keys, 0)
+                );
+                match r1 {
+                    Ok(items) => self.append_fetched(&mut collected, items),
                     Err(e) => errors.push(e),
                 }
-                self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
-                    .await;
+                if let Ok(items) = r2 { self.append_fetched(&mut collected, items); }
             }
-            "pop" => {
-                self.add_station(&mut collected, &mut errors, &mut used, "genre:pop", exclude_keys)
-                    .await;
-                self.add_station(&mut collected, &mut errors, &mut used, "genre:ruspop", exclude_keys)
-                    .await;
+            "calm" => {
+                used.push("user:onyourwave".to_string());
+                used.push("mood:calm".to_string());
+                let (r1, r2) = tokio::join!(
+                    self.rotor_station("user:onyourwave", exclude_keys, extra_rounds),
+                    self.rotor_station("mood:calm", exclude_keys, 0)
+                );
+                match r1 {
+                    Ok(items) => self.append_fetched(&mut collected, items),
+                    Err(e) => errors.push(e),
+                }
+                if let Ok(items) = r2 { self.append_fetched(&mut collected, items); }
             }
-            "energetic" => {
-                self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
-                    .await;
-                let fresh_cnt = collected.iter().filter(|t| !exclude_keys.contains(&t.key)).count();
-                if fresh_cnt < 10 {
-                    self.add_station(&mut collected, &mut errors, &mut used, "mood:energetic", exclude_keys)
-                        .await;
+            "gaming" => {
+                used.push("genre:phonkgenre".to_string());
+                used.push("user:onyourwave".to_string());
+                let (r1, r2) = tokio::join!(
+                    self.rotor_station("genre:phonkgenre", exclude_keys, extra_rounds),
+                    self.rotor_station("user:onyourwave", exclude_keys, 0)
+                );
+                match r1 {
+                    Ok(items) => self.append_fetched(&mut collected, items),
+                    Err(e) => errors.push(e),
+                }
+                if let Ok(items) = r2 { self.append_fetched(&mut collected, items); }
+            }
+            "weekly-new" => {
+                used.push("user:onyourwave".to_string());
+                let (ids_res, wave_res) = tokio::join!(
+                    self.yandex.new_release_album_ids("RU"),
+                    self.rotor_station("user:onyourwave", exclude_keys, 0)
+                );
+                if let Ok(ids) = ids_res {
+                    let offset = ((safe_page - 1) as usize) * 3;
+                    let batch_ids: Vec<String> = ids.into_iter().skip(offset).take(3).collect();
+                    let f0 = async {
+                        match batch_ids.first() {
+                            Some(id) => self.yandex.album_with_tracks_raw(id).await.ok(),
+                            None => None,
+                        }
+                    };
+                    let f1 = async {
+                        match batch_ids.get(1) {
+                            Some(id) => self.yandex.album_with_tracks_raw(id).await.ok(),
+                            None => None,
+                        }
+                    };
+                    let f2 = async {
+                        match batch_ids.get(2) {
+                            Some(id) => self.yandex.album_with_tracks_raw(id).await.ok(),
+                            None => None,
+                        }
+                    };
+                    let (a0, a1, a2) = tokio::join!(f0, f1, f2);
+                    for v in [a0, a1, a2].into_iter().flatten() {
+                        self.append_fetched(&mut collected, parse_album_volumes(&v));
+                    }
+                }
+                match wave_res {
+                    Ok(items) => self.append_fetched(&mut collected, items),
+                    Err(e) => errors.push(e),
                 }
             }
+            "pop" => {
+                used.push("genre:pop".to_string());
+                used.push("genre:ruspop".to_string());
+                let (r1, r2) = tokio::join!(
+                    self.rotor_station("genre:pop", exclude_keys, extra_rounds),
+                    self.rotor_station("genre:ruspop", exclude_keys, 0)
+                );
+                match r1 {
+                    Ok(items) => self.append_fetched(&mut collected, items),
+                    Err(e) => errors.push(e),
+                }
+                if let Ok(items) = r2 { self.append_fetched(&mut collected, items); }
+            }
+            "energetic" => {
+                used.push("user:onyourwave".to_string());
+                used.push("mood:energetic".to_string());
+                let (r1, r2) = tokio::join!(
+                    self.rotor_station("user:onyourwave", exclude_keys, extra_rounds),
+                    self.rotor_station("mood:energetic", exclude_keys, 0)
+                );
+                match r1 {
+                    Ok(items) => self.append_fetched(&mut collected, items),
+                    Err(e) => errors.push(e),
+                }
+                if let Ok(items) = r2 { self.append_fetched(&mut collected, items); }
+            }
             "for-me" | _ => {
-                self.add_station(&mut collected, &mut errors, &mut used, "user:onyourwave", exclude_keys)
-                    .await;
+                used.push("user:onyourwave".to_string());
                 if !liked_artist_ids.is_empty() {
                     let idx = (seed as usize + safe_page as usize) % liked_artist_ids.len();
                     let (aid, _) = &liked_artist_ids[idx];
                     let art_station = format!("artist:{}", aid);
-                    self.add_station(&mut collected, &mut errors, &mut used, &art_station, exclude_keys)
-                        .await;
-                    if let Ok(sim_val) = self.yandex.artist_similar_raw(aid).await {
-                        if let Some(arr) = sim_val.get("similarArtists").and_then(|v| v.as_array()) {
-                            if let Some(sa) = arr.get((safe_page as usize) % arr.len().max(1)) {
-                                if let Some(said) = sa.get("id").and_then(val_to_string) {
-                                    let sim_st = format!("artist:{}", said);
-                                    self.add_station(&mut collected, &mut errors, &mut used, &sim_st, exclude_keys)
-                                        .await;
-                                }
-                            }
-                        }
+                    used.push(art_station.clone());
+                    let (r1, r2) = tokio::join!(
+                        self.rotor_station("user:onyourwave", exclude_keys, extra_rounds),
+                        self.rotor_station(&art_station, exclude_keys, 0)
+                    );
+                    match r1 {
+                        Ok(items) => self.append_fetched(&mut collected, items),
+                        Err(e) => errors.push(e),
+                    }
+                    if let Ok(items) = r2 { self.append_fetched(&mut collected, items); }
+                } else {
+                    match self.rotor_station("user:onyourwave", exclude_keys, extra_rounds).await {
+                        Ok(items) => self.append_fetched(&mut collected, items),
+                        Err(e) => errors.push(e),
                     }
                 }
             }
         }
         if safe_page <= 1 {
-            self.send_rotor_feedback(category_id, "radioStarted", None, None)
-                .await;
+            let bg_self = self.clone();
+            let bg_cat = category_id.to_string();
+            tokio::spawn(async move {
+                bg_self.send_rotor_feedback(&bg_cat, "radioStarted", None, None).await;
+            });
         }
 
         if let Some(station) = genre_to_station(genre) {
             if category_id == "gaming" || station != "genre:phonkgenre" {
-                self.add_station(&mut collected, &mut errors, &mut used, station, exclude_keys)
+                self.add_station(&mut collected, &mut errors, &mut used, station, exclude_keys, 0)
                     .await;
             }
         }
 
-        if category_id == "for-me" && genre.trim() == "Все жанры" && !liked_genres.is_empty() {
+        if category_id == "for-me" && genre.trim() == "Все жанры" && !liked_genres.is_empty() && collected.len() < 10 {
             let gi = (seed as usize + safe_page as usize) % liked_genres.len();
             if let Some(station) = genre_to_station(&liked_genres[gi]) {
                 if station != "genre:phonkgenre" {
-                    self.add_station(&mut collected, &mut errors, &mut used, station, exclude_keys)
+                    self.add_station(&mut collected, &mut errors, &mut used, station, exclude_keys, 0)
                         .await;
                 }
             }
@@ -544,7 +630,7 @@ impl SourceClient {
         });
         let fresh_after_dedup = dedup.iter().filter(|t| !exclude_keys.contains(&t.key)).count();
         if fresh_after_dedup < 5 && !used.iter().any(|s| s == "user:onyourwave") {
-            self.add_station(&mut dedup, &mut errors, &mut used, "user:onyourwave", exclude_keys)
+            self.add_station(&mut dedup, &mut errors, &mut used, "user:onyourwave", exclude_keys, 0)
                 .await;
             dedup = Self::dedup_tracks(dedup);
             dedup.retain(|t| {
@@ -573,7 +659,10 @@ impl SourceClient {
     ) -> Option<PathBuf> {
         let dest = cache.cover_path(track_key);
         if dest.exists() {
-            return Some(dest);
+            if fs::metadata(&dest).map(|m| m.len() > 256).unwrap_or(false) {
+                return Some(dest);
+            }
+            let _ = fs::remove_file(&dest);
         }
         if url.is_empty() {
             return None;
@@ -582,11 +671,25 @@ impl SourceClient {
             let local = PathBuf::from(url);
             return if local.exists() { Some(local) } else { None };
         }
-        let resp = self.http.get(url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
+        let _permit = self.cover_sem.acquire().await.ok()?;
+        let mut bytes_opt = None;
+        for attempt in 0..2 {
+            let req = tokio::time::timeout(Duration::from_secs(10), self.http.get(url).send()).await;
+            if let Ok(Ok(resp)) = req {
+                if resp.status().is_success() {
+                    if let Ok(Ok(b)) = tokio::time::timeout(Duration::from_secs(10), resp.bytes()).await {
+                        if b.len() > 128 {
+                            bytes_opt = Some(b);
+                            break;
+                        }
+                    }
+                }
+            }
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
         }
-        let bytes = resp.bytes().await.ok()?;
+        let bytes = bytes_opt?;
         let img = image::load_from_memory(&bytes).ok()?;
         let resized = img.resize_to_fill(512, 512, FilterType::Triangle);
         let tmp = dest.with_extension(format!("jpg.{}.tmp", std::process::id()));

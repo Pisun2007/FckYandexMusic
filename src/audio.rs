@@ -561,6 +561,22 @@ fn reopen_wasapi_output(
     Ok((st2, fixed))
 }
 
+#[cfg(windows)]
+fn boost_audio_thread_priority() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+    }
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn boost_audio_thread_priority() {}
+
 fn run_audio_thread(
     cmd_rx: Receiver<AudioCmd>,
     event_tx: Sender<AudioEvent>,
@@ -569,6 +585,7 @@ fn run_audio_thread(
     has_track_flag: Arc<AtomicBool>,
     pending_seek_atomic: Arc<AtomicU64>,
 ) {
+    boost_audio_thread_priority();
     let mut current_vol = 0.72f32;
     let mut current_muted = false;
 
@@ -928,7 +945,7 @@ fn run_audio_thread(
                     buffering: false,
                 });
 
-                let mut max_ring = (sh.out_rate as usize) * sh.out_channels / 2;
+                let mut max_ring = (sh.out_rate as usize) * sh.out_channels * 2;
                 let mut base_seek_ms = 0u64;
                 let mut peak_buckets = Vec::<f32>::with_capacity(256);
                 let mut ended_naturally = false;
@@ -1036,7 +1053,7 @@ fn run_audio_thread(
                             } else if stall_since
                                 .get_or_insert_with(Instant::now)
                                 .elapsed()
-                                >= Duration::from_millis(1200)
+                                >= Duration::from_millis(2500)
                             {
                                 let cur_pos = position_ms.load(Ordering::Relaxed);
                                 sh.device_broken.store(true, Ordering::Relaxed);
@@ -1051,7 +1068,7 @@ fn run_audio_thread(
                                         last_cb_ticks = new_sh.callback_ticks.load(Ordering::Relaxed);
                                         stall_since = None;
                                         sh = new_sh;
-                                        max_ring = (sh.out_rate as usize) * sh.out_channels / 2;
+                                        max_ring = (sh.out_rate as usize) * sh.out_channels * 2;
                                         output_holder = Some(new_out);
                                         continue;
                                     }
