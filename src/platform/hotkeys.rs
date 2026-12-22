@@ -1130,27 +1130,12 @@ impl GlobalHotkeyManager {
         let paused = Arc::new(AtomicBool::new(false));
         let enabled = Arc::new(AtomicBool::new(true));
         let suppress_plain = Arc::new(AtomicBool::new(false));
-        let slots: Arc<Mutex<[Option<HotkeySpec>; 3]>> = Arc::new(Mutex::new([
-            initial_mute,
-            initial_prev,
-            initial_next,
-        ]));
-        let trigger_cb: Arc<dyn Fn(HotkeyAction) + Send + Sync> = {
-            let cb_mutex = Mutex::new(on_trigger);
-            Arc::new(move |act| {
-                if let Ok(g) = cb_mutex.lock() {
-                    g(act);
-                }
-            })
-        };
-
-        let slots_poll = Arc::clone(&slots);
-        let cb_poll = Arc::clone(&trigger_cb);
         let paused_bg = Arc::clone(&paused);
         let enabled_bg = Arc::clone(&enabled);
         let suppress_plain_bg = Arc::clone(&suppress_plain);
 
         thread::spawn(move || {
+            let mut local_slots = [initial_mute, initial_prev, initial_next];
             let mut prev_active = [false; 3];
             loop {
                 loop {
@@ -1158,9 +1143,7 @@ impl GlobalHotkeyManager {
                         Ok((act, next)) => {
                             let idx = hotkey_slot(act);
                             let is_down_now = next.as_ref().map(|s| is_vk_down(s.vk)).unwrap_or(false);
-                            if let Ok(mut sg) = slots_poll.lock() {
-                                sg[idx] = next;
-                            }
+                            local_slots[idx] = next;
                             prev_active[idx] = is_down_now;
                         }
                         Err(TryRecvError::Empty) => break,
@@ -1177,8 +1160,7 @@ impl GlobalHotkeyManager {
                     thread::sleep(std::time::Duration::from_millis(25));
                     continue;
                 }
-                let snapshot = slots_poll.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let any_set = snapshot.iter().any(|s| s.is_some());
+                let any_set = local_slots.iter().any(|s| s.is_some());
                 if !any_set {
                     prev_active = [false; 3];
                     thread::sleep(std::time::Duration::from_millis(120));
@@ -1187,18 +1169,18 @@ impl GlobalHotkeyManager {
                 #[cfg(windows)]
                 {
                     let (ctrl, alt, shift) = win_modifiers_held();
-                    let active_slots = match_hotkey_slots(&snapshot, ctrl, alt, shift, is_vk_down);
+                    let active_slots = match_hotkey_slots(&local_slots, ctrl, alt, shift, is_vk_down);
                     let sup = suppress_plain_bg.load(Ordering::Relaxed);
                     for i in 0..3 {
-                        let is_plain = snapshot[i].as_ref().map(|s| s.mods == 0).unwrap_or(false);
+                        let is_plain = local_slots[i].as_ref().map(|s| s.mods == 0).unwrap_or(false);
                         let trigger_ok = active_slots[i] && !(sup && is_plain);
                         if trigger_ok && !prev_active[i] {
-                            cb_poll(slot_action(i));
+                            on_trigger(slot_action(i));
                         }
                         prev_active[i] = active_slots[i];
                     }
                 }
-                thread::sleep(std::time::Duration::from_millis(10));
+                thread::sleep(std::time::Duration::from_millis(16));
             }
         });
 

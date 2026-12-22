@@ -4,10 +4,10 @@
 
 **Нативный музыкальный плеер для Windows на Rust**
 
-[![Release](https://img.shields.io/badge/release-v3.1.1-f43f5e?style=flat-square)](https://github.com/Pisun2007/FckYandexMusic/releases)
+[![Release](https://img.shields.io/badge/release-v4.0.0-f43f5e?style=flat-square)](https://github.com/Pisun2007/FckYandexMusic/releases)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0ea5e9?style=flat-square)](#установка)
 [![License](https://img.shields.io/badge/license-MIT-8b5cf6?style=flat-square)](LICENSE)
-[![VirusTotal](https://img.shields.io/badge/VirusTotal-scan-394EFF?style=flat-square&logo=virustotal&logoColor=white)](https://www.virustotal.com/gui/file-analysis/OTk0OTZhNTc5YTNmZTU4NWUxYzRjZGViMjMxYmY1YzE6MTc5NzkxNDA3Ng==)
+[![VirusTotal](https://img.shields.io/badge/VirusTotal-scan-394EFF?style=flat-square&logo=virustotal&logoColor=white)](https://www.virustotal.com/gui/file-analysis/ZGQzM2FlYzlmMzAwMjE5ZGZkNDE1NjhhMjc1MDQxM2U6MTc5NzkyMjA2OA==)
 
 [Скачать](https://github.com/Pisun2007/FckYandexMusic/releases) · [Установка](#установка) · [Лицензия](LICENSE)
 
@@ -23,7 +23,7 @@
 - **Подписка Плюс не требуется** — работает с обычным аккаунтом Яндекс Музыки, без платной подписки.
 - **Перенос плейлиста из Яндекс Музыки** — можно портировать ваш плейлист по ссылке прямо в приложение.
 - **Минимум мусора** — ничего лишнего в интерфейсе и на диске, только музыка.
-- **Минимум ресурсов** — вне трея ~158 МБ ОЗУ, при сворачивании в трей падает до ~2,9 МБ (0% ЦП).
+- **Минимум ресурсов** — вне трея ~121 МБ ОЗУ, при сворачивании в трей падает до ~2,9 МБ (0% ЦП).
 
 > Приложение всё ещё сырое — о всех багах и идеях по улучшению пишите в [Issues](https://github.com/Pisun2007/FckYandexMusic/issues).
 
@@ -59,7 +59,7 @@
 ## Потребление памяти
 
 <p align="center">
-  <img src="https://github.com/user-attachments/assets/cc7d390a-4373-440d-8fd0-a5e7a47ba6bf" alt="Потребление ОЗУ — вне трея и в трее" width="100%">
+  <img src="assets/ram_usage.svg" alt="Потребление ОЗУ — вне трея и в трее" width="100%">
 </p>
 
 ## Благодарности
@@ -69,7 +69,7 @@
 
 ## Установка
 
-1. Скачайте **`FckYandexSetup.exe`** со страницы [Releases](https://github.com/Pisun2007/FckYandexMusic/releases) ([VirusTotal](https://www.virustotal.com/gui/file-analysis/OTk0OTZhNTc5YTNmZTU4NWUxYzRjZGViMjMxYmY1YzE6MTc5NzkxNDA3Ng==)).
+1. Скачайте **`FckYandexSetup.exe`** со страницы [Releases](https://github.com/Pisun2007/FckYandexMusic/releases) ([VirusTotal](https://www.virustotal.com/gui/file-analysis/ZGQzM2FlYzlmMzAwMjE5ZGZkNDE1NjhhMjc1MDQxM2U6MTc5NzkyMjA2OA==)).
 2. При первом запуске вставьте свой OAuth-токен Яндекс Музыки (внутри приложения вложена инструкция).
 
 ## Сборка и лицензия

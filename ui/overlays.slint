@@ -505,11 +505,18 @@ export component FullscreenOverlay inherits Rectangle {
     in property <[string]> plain-lyrics;
     in property <bool> lyrics-loading: false;
     in property <string> lyrics-status: "";
+    in property <float> vocal-energy: 0.0;
+    in property <float> vocal-onset: 0.0;
+    in property <float> bass-energy: 0.0;
+    in property <bool> karaoke-gap-active: false;
+    in property <string> lyrics-offset-label: "0.00 с";
+    in property <bool> lyrics-offset-nonzero: false;
     in-out property <int> mode: 0;
     in property <bool> shown: false;
 
     callback close();
     callback ensure-lyrics();
+    callback adjust-lyrics-offset(int);
     callback open-album();
     callback open-artist();
     callback open-artist-chip(string, string);
@@ -960,32 +967,50 @@ export component FullscreenOverlay inherits Rectangle {
             HorizontalLayout {
                 alignment: center;
                 Rectangle {
-                    width: 280px;
-                    height: 280px;
-                    border-radius: 22px;
-                    clip: true;
-                    background: #17131d;
-                    border-width: 1px;
-                    border-color: kp-cov-ta.has-hover ? Theme.border-strong : Theme.border-image;
-                    animate border-color { duration: Theme.dur-hover; easing: ease-out; }
+                    width: 296px;
+                    height: 296px;
+                    background: transparent;
 
-                    if root.track.has-cover : Image {
-                        width: 100%;
-                        height: 100%;
-                        source: root.track.cover;
-                        image-fit: cover;
-                    }
-                    if !root.track.has-cover : VecIcon {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        commands: Icons.disc;
-                        icon-size: 64px;
-                        stroke-color: Theme.text-muted;
+                    if !root.is-preview && !Theme.reduced-motion && root.is-playing : Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: 296px;
+                        height: 296px;
+                        border-radius: 28px;
+                        background: @radial-gradient(circle, #ffffff28 0%, #ffffff00 72%);
+                        opacity: 0.08 + root.bass-energy * 0.16 + root.vocal-energy * 0.10;
                     }
 
-                    kp-cov-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.close(); }
+                    Rectangle {
+                        x: 8px;
+                        y: 8px;
+                        width: 280px;
+                        height: 280px;
+                        border-radius: 22px;
+                        clip: true;
+                        background: #17131d;
+                        border-width: 1px;
+                        border-color: kp-cov-ta.has-hover ? Theme.border-strong : Theme.border-image;
+                        animate border-color { duration: Theme.dur-hover; easing: ease-out; }
+
+                        if root.track.has-cover : Image {
+                            width: 100%;
+                            height: 100%;
+                            source: root.track.cover;
+                            image-fit: cover;
+                        }
+                        if !root.track.has-cover : VecIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            commands: Icons.disc;
+                            icon-size: 64px;
+                            stroke-color: Theme.text-muted;
+                        }
+
+                        kp-cov-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.close(); }
+                        }
                     }
                 }
             }
@@ -1102,6 +1127,103 @@ export component FullscreenOverlay inherits Rectangle {
                     clicked => { root.mode = 1; }
                 }
             }
+
+            if !root.is-preview && root.lyrics.length > 0 : HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 30px;
+                    width: offset-inner.preferred-width + 8px;
+                    border-radius: 999px;
+                    background: Theme.surface-control;
+                    border-width: 1px;
+                    border-color: root.lyrics-offset-nonzero ? Theme.accent-soft : Theme.border-subtle;
+
+                    offset-inner := HorizontalLayout {
+                        x: 4px;
+                        height: 100%;
+                        spacing: 2px;
+                        alignment: center;
+
+                        Rectangle {
+                            width: 24px;
+                            height: 22px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 999px;
+                            background: off-minus-ta.has-hover ? Theme.surface-control-hover : transparent;
+                            animate background { duration: Theme.dur-hover; easing: ease-out; }
+                            accessible-role: button;
+                            accessible-label: "Текст раньше на 0.25 секунды";
+
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "−";
+                                color: Theme.text-primary;
+                                font-size: 13px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            off-minus-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.adjust-lyrics-offset(-250); }
+                            }
+                        }
+
+                        Rectangle {
+                            min-width: 68px;
+                            height: 22px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 999px;
+                            background: off-reset-ta.has-hover ? Theme.surface-control-hover : transparent;
+                            animate background { duration: Theme.dur-hover; easing: ease-out; }
+                            accessible-role: button;
+                            accessible-label: "Сбросить сдвиг текста";
+
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                text: root.lyrics-offset-label;
+                                color: root.lyrics-offset-nonzero ? Theme.accent-hover : Theme.text-secondary;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            off-reset-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.adjust-lyrics-offset(0); }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 24px;
+                            height: 22px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 999px;
+                            background: off-plus-ta.has-hover ? Theme.surface-control-hover : transparent;
+                            animate background { duration: Theme.dur-hover; easing: ease-out; }
+                            accessible-role: button;
+                            accessible-label: "Текст позже на 0.25 секунды";
+
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "+";
+                                color: Theme.text-primary;
+                                font-size: 13px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            off-plus-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.adjust-lyrics-offset(250); }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         karaoke-scroll := ScrollView {
@@ -1133,9 +1255,18 @@ export component FullscreenOverlay inherits Rectangle {
                 }
                 self.content-y = max(
                     min(0px, self.vis-h - self.cont-h),
-                    min(0px, -(40px + self.target-idx * 62px + 22px - self.vis-h / 2))
+                    min(0px, -(40px + self.target-idx * 64px + 24px - self.vis-h * 0.38))
                 );
                 self.pending-jump = false;
+            }
+
+            changed target-idx => {
+                if (self.is-open && !self.is-loading && !root.is-preview && self.line-count > 0 && self.vis-h >= 80px && self.cont-h > self.vis-h) {
+                    self.content-y = max(
+                        min(0px, self.vis-h - self.cont-h),
+                        min(0px, -(40px + self.target-idx * 64px + 24px - self.vis-h * 0.38))
+                    );
+                }
             }
 
             init => {
@@ -1189,6 +1320,7 @@ export component FullscreenOverlay inherits Rectangle {
             }
 
             VerticalLayout {
+                width: karaoke-scroll.visible-width - 16px;
                 padding-top: 40px;
                 padding-bottom: 40px;
                 spacing: 18px;
@@ -1209,8 +1341,10 @@ export component FullscreenOverlay inherits Rectangle {
                 }
 
                 if !root.lyrics-loading && root.lyrics.length == 0 && root.plain-lyrics.length > 0 : VerticalLayout {
+                    width: 100%;
                     spacing: 12px;
                     for pl in root.plain-lyrics : Text {
+                        width: parent.width;
                         text: pl;
                         color: Theme.text-primary;
                         font-family: Theme.font-sans;
@@ -1220,36 +1354,56 @@ export component FullscreenOverlay inherits Rectangle {
                     }
                 }
 
+                if !root.is-preview && !Theme.reduced-motion && root.karaoke-gap-active && root.lyrics.length > 0 : HorizontalLayout {
+                    alignment: start;
+                    padding-left: 14px;
+                    spacing: 8px;
+                    height: 20px;
+
+                    for idx in [0, 1, 2] : Rectangle {
+                        y: (parent.height - self.height) / 2 - (idx == 1 ? root.bass-energy * 3px : root.vocal-energy * 2px);
+                        width: 7px + root.bass-energy * 2px;
+                        height: 7px + root.bass-energy * 2px;
+                        border-radius: 5px;
+                        background: #ffffff;
+                        opacity: 0.30 + (idx == 1 ? root.bass-energy * 0.50 : root.vocal-energy * 0.45);
+                    }
+                }
+
                 for line in root.lyrics : line-row := Rectangle {
-                    height: 44px;
-                    border-radius: 10px;
+                    property <bool> is-multi-line: base-txt.preferred-height > 42px;
+                    property <length> half-h: (self.height) / 2;
+                    height: max(48px, base-txt.preferred-height + 16px);
+                    border-radius: 12px;
+                    clip: true;
                     background: !root.is-preview && line-ta.has-hover ? #ffffff0a : transparent;
                     animate background { duration: Theme.dur-hover; easing: ease-out; }
 
                     base-txt := Text {
-                        x: 10px;
+                        x: 14px;
                         y: 0px;
-                        width: min(self.preferred-width, parent.width - 20px);
+                        width: parent.width - 26px;
                         height: 100%;
                         text: line.text;
                         font-family: Theme.font-sans;
-                        font-size: root.is-preview ? 21px : (line.state == 0 ? 27px : (line.state == -1 || line.state == 1 ? 23px : 21px));
-                        font-weight: root.is-preview ? 600 : 700;
+                        font-size: root.is-preview ? 21px : (line.state == 0 ? 27px : (line.state == 1 ? 22.5px : (line.state == -1 ? 21.5px : 20px)));
+                        font-weight: root.is-preview ? 600 : (line.state == 0 ? 700 : 600);
                         vertical-alignment: center;
-                        overflow: elide;
+                        wrap: word-wrap;
                         color: root.is-preview
                             ? Theme.text-primary
                             : (line.state < 0
-                                ? #ffffff96
-                                : (line.state == 0 ? #ffffff42 : (line.state == 1 ? #ffffff48 : #ffffff2c)));
+                                ? (line.state == -1 ? #ffffff6e : #ffffff34)
+                                : (line.state == 0 ? (Theme.reduced-motion ? #ffffff : #ffffff42) : (line.state == 1 ? #ffffff66 : #ffffff36)));
                         animate color { duration: Theme.dur-lyric; easing: ease-out; }
+                        animate font-size { duration: Theme.reduced-motion ? 0ms : 220ms; easing: ease-out; }
                     }
 
-                    if !root.is-preview && line.state == 0 : Rectangle {
-                        x: 10px;
+                    if !root.is-preview && !Theme.reduced-motion && !line-row.is-multi-line && line.state == 0 : Rectangle {
+                        x: 14px;
                         y: 0px;
                         height: 100%;
-                        width: min(line-row.width - 20px, base-txt.preferred-width) * max(0.0, min(1.0, line.fill));
+                        width: min(line-row.width - 26px, base-txt.preferred-width) * max(0.0, min(1.0, line.fill));
                         clip: true;
                         background: transparent;
                         animate width { duration: Theme.dur-sweep; easing: linear; }
@@ -1258,15 +1412,74 @@ export component FullscreenOverlay inherits Rectangle {
                             x: 0px;
                             y: 0px;
                             height: 100%;
-                            width: min(line-row.width - 20px, base-txt.preferred-width);
+                            width: min(line-row.width - 26px, base-txt.preferred-width);
                             text: line.text;
                             font-family: Theme.font-sans;
                             font-size: 27px;
                             font-weight: 700;
                             vertical-alignment: center;
-                            overflow: elide;
                             color: #ffffff;
                         }
+                    }
+
+                    if !root.is-preview && !Theme.reduced-motion && line-row.is-multi-line && line.state == 0 : Rectangle {
+                        x: 14px;
+                        y: 0px;
+                        height: line-row.half-h;
+                        width: (line-row.width - 26px) * max(0.0, min(1.0, line.fill * 2.0));
+                        clip: true;
+                        background: transparent;
+                        animate width { duration: Theme.dur-sweep; easing: linear; }
+
+                        Text {
+                            x: 0px;
+                            y: 0px;
+                            height: line-row.height;
+                            width: line-row.width - 26px;
+                            text: line.text;
+                            font-family: Theme.font-sans;
+                            font-size: 27px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                            color: #ffffff;
+                        }
+                    }
+
+                    if !root.is-preview && !Theme.reduced-motion && line-row.is-multi-line && line.state == 0 && line.fill > 0.5 : Rectangle {
+                        x: 14px;
+                        y: line-row.half-h;
+                        height: line-row.height - line-row.half-h;
+                        width: (line-row.width - 26px) * max(0.0, min(1.0, (line.fill - 0.5) * 2.0));
+                        clip: true;
+                        background: transparent;
+                        animate width { duration: Theme.dur-sweep; easing: linear; }
+
+                        Text {
+                            x: 0px;
+                            y: -line-row.half-h;
+                            height: line-row.height;
+                            width: line-row.width - 26px;
+                            text: line.text;
+                            font-family: Theme.font-sans;
+                            font-size: 27px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                            color: #ffffff;
+                        }
+                    }
+
+                    if !root.is-preview && !Theme.reduced-motion && !line-row.is-multi-line && line.state == 0 && line.fill > 0.02 && line.fill < 0.99 : Rectangle {
+                        property <length> max-w: min(line-row.width - 26px, base-txt.preferred-width);
+                        x: 14px + max(0px, self.max-w * max(0.0, min(1.0, line.fill)) - 11px);
+                        y: 6px;
+                        width: 22px;
+                        height: parent.height - 12px;
+                        border-radius: 10px;
+                        background: @linear-gradient(90deg, #ffffff00 0%, #ffffff26 45%, #ffffff00 100%);
+                        opacity: 0.55;
+                        animate x { duration: Theme.dur-sweep; easing: linear; }
                     }
 
                     line-ta := TouchArea {
@@ -1915,7 +2128,7 @@ export component AuthGate inherits Rectangle {
     in property <bool> checking: false;
     in property <string> error-text: "";
     in property <bool> allow-offline: false;
-    in property <string> version-label: "v3.1.1";
+    in property <string> version-label: "v4.0.0";
 
     callback submit(string);
     callback retry();
@@ -2112,10 +2325,12 @@ export component AuthGate inherits Rectangle {
                         }
                     }
                     Text {
-                        text: "Хранится в зашифрованном %APPDATA%\\FckYandex\\token.crypt · никому не передаётся";
+                        text: "Хранится в token.crypt (зашифрован) · никому не передаётся";
                         color: Theme.text-muted;
                         font-size: 11.5px;
                         vertical-alignment: center;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
                     }
                 }
             }

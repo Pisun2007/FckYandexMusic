@@ -144,6 +144,7 @@ impl Database {
                 shown_at INTEGER NOT NULL,
                 PRIMARY KEY (track_key, session_id)
             );
+            CREATE INDEX IF NOT EXISTS idx_play_history_track_time ON play_history(track_key, played_at DESC);
             CREATE INDEX IF NOT EXISTS idx_wave_history_session ON wave_history(session_id);
 
             CREATE TABLE IF NOT EXISTS blocked_artists (
@@ -164,6 +165,7 @@ impl Database {
             "ALTER TABLE likes ADD COLUMN origin INTEGER NOT NULL DEFAULT 0",
             "UPDATE tracks SET artwork_url = '' WHERE artwork_url LIKE '%archive.org/services/img/%'",
             "DELETE FROM lyrics_cache WHERE payload_json LIKE '%подписку на %' OR payload_json LIKE '%Подписку на %' OR payload_json LIKE '%подписка на %' OR payload_json LIKE '%Подписка на %' OR payload_json LIKE '%чтобы видеть тексты%' OR payload_json LIKE '%оформите Плюс%' OR payload_json LIKE '%оформите плюс%' OR payload_json LIKE '%Яндекс Плюс%'",
+            "DELETE FROM play_history WHERE id NOT IN (SELECT id FROM play_history ORDER BY played_at DESC LIMIT 5000)",
         ] {
             let _ = self.conn.execute(sql, []);
         }
@@ -385,7 +387,8 @@ impl Database {
         } else {
             let tx = self.conn.unchecked_transaction()?;
             tx.execute("DELETE FROM likes WHERE track_key = ?1", params![key])?;
-            self.bump_artist_weight(artist, -1.0)?;
+            self.bump_artist_weight(artist, -2.5)?;
+            self.bump_genre_weight(genre, -1.0)?;
             tx.commit()?;
         }
         Ok(())
@@ -403,7 +406,8 @@ impl Database {
             self.bump_genre_weight(genre, -1.5)?;
         } else {
             tx.execute("DELETE FROM dislikes WHERE track_key = ?1", params![key])?;
-            self.bump_artist_weight(artist, 2.0)?;
+            self.bump_artist_weight(artist, 4.0)?;
+            self.bump_genre_weight(genre, 1.5)?;
         }
         tx.commit()
     }
@@ -636,6 +640,10 @@ impl Database {
 
     pub fn shrink_memory(&self) {
         let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
+    pub fn checkpoint_wal(&self) {
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
     }
 
     pub fn get_cached_lyrics(&self, pair_key: &str) -> Option<LyricsPayload> {
@@ -1079,6 +1087,12 @@ mod tests {
         assert_eq!(lo.get("k2").unwrap().1, 1);
         assert_eq!(lo.get("k1").unwrap().0, 0);
         assert_eq!(lo.get("k1").unwrap().1, 2);
+
+        db.set_like("k1", "Sym Artist", "indie", true).unwrap();
+        db.set_like("k1", "Sym Artist", "indie", false).unwrap();
+        let (aw_after, gw_after) = db.load_weights();
+        assert!(aw_after.get("sym artist").copied().unwrap_or(0.0).abs() < 1e-4);
+        assert!(gw_after.get("indie").copied().unwrap_or(0.0).abs() < 1e-4);
 
         drop(db);
         let _ = fs::remove_file(&tmp);

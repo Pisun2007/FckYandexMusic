@@ -26,7 +26,7 @@ use slint::{Color, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffe
 use tokio::runtime::{Builder as RtBuilder, Runtime};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-use audio::{AudioCmd, AudioEngine, AudioEvent, AudioSourceInput, StreamBuffer};
+use audio::{AudioCmd, AudioEngine, AudioErrorKind, AudioEvent, AudioSourceInput, StreamBuffer};
 use cache::DiskCache;
 use catalog::{fetch_album_page, fetch_artist_page, AlbumPageData, ArtistPageData};
 use db::Database;
@@ -45,29 +45,13 @@ use media::{MediaSession, OsMediaAction};
 use models::{
     artist_names_norm, canonical_pair_key, chunk_saved_tracks, contains_cyrillic, dedup_rank,
     format_gb, format_time, is_valid_wave_duration, is_wave_track_allowed, normalize_text,
-    parse_playlist_json, preview_waveform, resample_waveform, split_artist_chips, LyricsPayload,
-    Track,
+    parse_playlist_json, preview_waveform, resample_waveform, split_artist_chips, LyricEntry,
+    LyricsPayload, Track,
 };
 use sources::SourceClient;
 use yandex::{ResolvedStream, TokenCheckError};
 
 slint::include_modules!();
-
-#[cfg(windows)]
-fn lower_process_priority() {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> isize;
-        fn SetPriorityClass(h_process: isize, dw_priority_class: u32) -> i32;
-    }
-    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-    unsafe {
-        let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-    }
-}
-
-#[cfg(not(windows))]
-fn lower_process_priority() {}
 
 #[cfg(windows)]
 fn copy_text_to_clipboard(text: &str) -> bool {
@@ -785,7 +769,7 @@ fn load_image_from_path(path: &Path) -> Option<(Image, Image, (u8, u8, u8))> {
     let bytes = fs::read(path).ok()?;
     let raw = image::load_from_memory(&bytes).ok()?;
     let decoded = if raw.width() > 320 || raw.height() > 320 {
-        raw.resize(320, 320, FilterType::Lanczos3).to_rgba8()
+        raw.resize(320, 320, FilterType::Triangle).to_rgba8()
     } else {
         raw.to_rgba8()
     };
@@ -821,8 +805,8 @@ fn load_image_from_path(path: &Path) -> Option<(Image, Image, (u8, u8, u8))> {
 }
 
 struct ImageCache {
-    entries: HashMap<String, (Image, Image, (u8, u8, u8))>,
-    order: Vec<String>,
+    entries: HashMap<String, (u64, (Image, Image, (u8, u8, u8)))>,
+    tick: u64,
     inflight: HashMap<String, Instant>,
 }
 
@@ -830,9 +814,14 @@ impl ImageCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            order: Vec::new(),
+            tick: 0,
             inflight: HashMap::new(),
         }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
     }
 
     fn is_inflight(&mut self, key: &str) -> bool {
@@ -846,40 +835,40 @@ impl ImageCache {
     }
 
     fn insert(&mut self, key: String, val: (Image, Image, (u8, u8, u8))) {
-        if self.order.len() >= 96 && !self.entries.contains_key(&key) {
-            if let Some(old) = self.order.first().cloned() {
-                self.order.remove(0);
-                self.entries.remove(&old);
+        if self.entries.len() >= 96 && !self.entries.contains_key(&key) {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
             }
         }
-        self.order.retain(|k| k != &key);
-        self.order.push(key.clone());
-        self.entries.insert(key, val);
+        let ts = self.next_tick();
+        self.entries.insert(key, (ts, val));
     }
 
     fn shrink_for_tray(&mut self, keep_keys: &HashSet<String>) {
         self.entries.retain(|k, _| keep_keys.contains(k));
-        self.order.retain(|k| keep_keys.contains(k));
         self.entries.shrink_to_fit();
-        self.order.shrink_to_fit();
         self.inflight.clear();
         self.inflight.shrink_to_fit();
     }
 
     fn touch(&mut self, key: &str) {
-        if self.entries.contains_key(key) {
-            self.order.retain(|k| k != key);
-            self.order.push(key.to_string());
+        let ts = self.next_tick();
+        if let Some((slot_ts, _)) = self.entries.get_mut(key) {
+            *slot_ts = ts;
         }
     }
 
     fn get(&self, key: &str) -> Option<&(Image, Image, (u8, u8, u8))> {
-        self.entries.get(key)
+        self.entries.get(key).map(|(_, v)| v)
     }
 
     fn clear(&mut self) {
         self.entries.clear();
-        self.order.clear();
         self.inflight.clear();
     }
 }
@@ -935,7 +924,20 @@ struct AppState {
     preview_lyrics_loading: bool,
     preview_lyrics_status: String,
     preview_lyrics_gen: Arc<AtomicU64>,
-    last_karaoke_active_idx: std::cell::Cell<Option<usize>>,
+    last_karaoke_active_idx: std::cell::Cell<Option<i32>>,
+    last_karaoke_fill: std::cell::Cell<f32>,
+    last_karaoke_now_ms: std::cell::Cell<u64>,
+    lyrics_offset_ms: i64,
+    lyrics_offset_pair: String,
+    last_ui_offset_ms: std::cell::Cell<Option<i64>>,
+    last_ui_time_secs: std::cell::Cell<i32>,
+    last_ui_waveform_key: RefCell<String>,
+    last_ui_waveform_len: std::cell::Cell<usize>,
+    cached_cache_bytes: std::cell::Cell<u64>,
+    cache_stats_dirty: std::cell::Cell<bool>,
+    theme_previews_loaded: std::cell::Cell<bool>,
+    current_vocal_env: Vec<f32>,
+    waveform_gen: Arc<AtomicU64>,
     active_stream_buf: Option<Arc<StreamBuffer>>,
     prefetched_key: Option<String>,
     search_gen: Arc<AtomicU64>,
@@ -945,6 +947,7 @@ struct AppState {
     is_buffering: bool,
     buffering_started_at: Option<Instant>,
     like_order: HashMap<String, (i32, i64, i64)>,
+    saved_session_pinned: HashMap<String, (i32, i64, i64)>,
     is_shuffle: bool,
     is_repeat: bool,
     volume: f32,
@@ -1063,6 +1066,11 @@ impl AppState {
     }
 
     fn mark_wave_played(&mut self, key: &str) {
+        if self.wave_played_keys.len() > 2500 {
+            self.wave_played_keys.clear();
+            self.wave_played_pairs.clear();
+            self.wave_seen_prev.clear();
+        }
         self.wave_played_keys.insert(key.to_string());
         self.wave_seen_prev.insert(key.to_string());
         if let Some(t) = self.tracks.get(key) {
@@ -1356,8 +1364,24 @@ impl AppState {
         self.wave_keys = spaced;
     }
 
+    fn ensure_theme_previews_loaded(&self, ui: &MainWindow) {
+        if self.theme_previews_loaded.get() {
+            return;
+        }
+        self.theme_previews_loaded.set(true);
+        ui.set_theme_preview_bonbon(decode_embedded_image(THEME_BONBON_WEBP));
+        ui.set_theme_preview_sugar(decode_embedded_image(THEME_SUGAR_WEBP));
+        ui.set_theme_preview_night(decode_embedded_image(THEME_NIGHT_WEBP));
+        ui.set_theme_preview_carbon(decode_embedded_image(THEME_CARBON_WEBP));
+        ui.set_theme_preview_midnight(decode_embedded_image(THEME_MIDNIGHT_WEBP));
+    }
+
     fn refresh_cache_ui(&self, ui: &MainWindow) {
-        let used = self.cache.total_bytes(&self.db);
+        if self.cache_stats_dirty.get() {
+            self.cached_cache_bytes.set(self.cache.total_bytes(&self.db));
+            self.cache_stats_dirty.set(false);
+        }
+        let used = self.cached_cache_bytes.get();
         let limit_gb = self.cache.limit_gb();
         let limit_bytes = self.cache.limit_bytes().max(1);
         let enabled = self.cache.is_enabled();
@@ -1373,14 +1397,25 @@ impl AppState {
     }
 
     fn sorted_liked_tracks(&self) -> Vec<&Track> {
+        let on_saved = self.active_page == 3;
         let mut liked: Vec<&Track> = self
             .tracks
             .values()
-            .filter(|t| t.liked && !t.disliked)
+            .filter(|t| (t.liked && !t.disliked) || (on_saved && self.saved_session_pinned.contains_key(&t.key)))
             .collect();
         liked.sort_by(|a, b| {
-            let (ora, oa, ta) = self.like_order.get(&a.key).copied().unwrap_or((0, 0, 0));
-            let (orb, ob, tb) = self.like_order.get(&b.key).copied().unwrap_or((0, 0, 0));
+            let (ora, oa, ta) = self
+                .like_order
+                .get(&a.key)
+                .or_else(|| self.saved_session_pinned.get(&a.key))
+                .copied()
+                .unwrap_or((0, 0, 0));
+            let (orb, ob, tb) = self
+                .like_order
+                .get(&b.key)
+                .or_else(|| self.saved_session_pinned.get(&b.key))
+                .copied()
+                .unwrap_or((0, 0, 0));
             match ora.cmp(&orb) {
                 std::cmp::Ordering::Equal => {
                     if ora == 0 {
@@ -1406,38 +1441,97 @@ impl AppState {
         update_lyric_vec_model(&self.preview_lyrics_model, Vec::new());
     }
 
+    fn format_lyrics_offset(ms: i64) -> String {
+        if ms == 0 {
+            return "0.00 с".to_string();
+        }
+        let sign = if ms > 0 { "+" } else { "−" };
+        let abs = ms.unsigned_abs();
+        format!("{}{}.{:02} с", sign, abs / 1000, (abs % 1000) / 10)
+    }
+
+    fn sync_offset_ui(&self, ui: &MainWindow) {
+        if self.last_ui_offset_ms.get() == Some(self.lyrics_offset_ms) {
+            return;
+        }
+        self.last_ui_offset_ms.set(Some(self.lyrics_offset_ms));
+        ui.set_lyrics_offset_label(SharedString::from(Self::format_lyrics_offset(self.lyrics_offset_ms)));
+        ui.set_lyrics_offset_nonzero(self.lyrics_offset_ms != 0);
+    }
+
+    fn compute_line_fill(&self, entry: &LyricEntry, now_ms: u64, active_idx: i32, reduced: bool) -> f32 {
+        if reduced {
+            return 1.0;
+        }
+        let env_opt = (!self.current_vocal_env.is_empty()).then_some(self.current_vocal_env.as_slice());
+        let raw_fill = if !entry.words.is_empty() {
+            entry.fill_at(now_ms)
+        } else {
+            entry.fill_at_with_vocal(now_ms, env_opt, audio::VOCAL_ENV_STEP_MS)
+        };
+        let prev_now = self.last_karaoke_now_ms.get();
+        let same_line = self.last_karaoke_active_idx.get() == Some(active_idx);
+        let fill = if same_line && now_ms >= prev_now && now_ms.saturating_sub(prev_now) < 600 {
+            raw_fill.max(self.last_karaoke_fill.get())
+        } else {
+            raw_fill
+        };
+        fill.clamp(0.0, 1.0)
+    }
+
     fn sync_lyrics_models(&self, ui: &MainWindow, update_plain: bool) {
-        let now_ms = self.audio.position_ms().saturating_add(60);
+        let now_ms = (self.audio.position_ms() as i64 - self.lyrics_offset_ms).max(0) as u64;
+        self.sync_offset_ui(ui);
+        let reduced = ui.global::<Theme>().get_reduced_motion();
         let mut out_active_idx = 0i32;
         if !update_plain && self.current_lyrics.has_synced {
             let lines = &self.current_lyrics.lines;
             if lines.is_empty() {
+                ui.set_karaoke_gap_active(false);
                 return;
             }
-            let active_idx = lines
-                .partition_point(|e| e.start_ms <= now_ms)
-                .saturating_sub(1);
-            out_active_idx = active_idx as i32;
+            let active_key: i32 = if now_ms < lines[0].start_ms {
+                -1
+            } else {
+                lines
+                    .partition_point(|e| e.start_ms <= now_ms)
+                    .saturating_sub(1) as i32
+            };
+            out_active_idx = active_key.max(0);
+            let gap_active = !reduced
+                && (active_key < 0
+                    || (active_key as usize + 1 < lines.len()
+                        && lines[active_key as usize + 1]
+                            .start_ms
+                            .saturating_sub(lines[active_key as usize].end_ms)
+                            >= 4000
+                        && now_ms >= lines[active_key as usize].end_ms));
+            ui.set_karaoke_gap_active(gap_active);
             let model_len = slint::Model::row_count(self.lyrics_model.as_ref());
-            if model_len == lines.len() && self.last_karaoke_active_idx.get() == Some(active_idx) {
-                let fill = lines[active_idx].fill_at(now_ms);
-                if let Some(mut old) = slint::Model::row_data(self.lyrics_model.as_ref(), active_idx) {
-                    if (old.fill - fill).abs() > 0.002 || old.state != 0 {
-                        old.state = 0;
-                        old.fill = fill;
-                        slint::Model::set_row_data(self.lyrics_model.as_ref(), active_idx, old);
+            if model_len == lines.len() && self.last_karaoke_active_idx.get() == Some(active_key) {
+                if active_key >= 0 {
+                    let active_idx = active_key as usize;
+                    let fill = self.compute_line_fill(&lines[active_idx], now_ms, active_key, reduced);
+                    self.last_karaoke_fill.set(fill);
+                    self.last_karaoke_now_ms.set(now_ms);
+                    if let Some(mut old) = slint::Model::row_data(self.lyrics_model.as_ref(), active_idx) {
+                        if (old.fill - fill).abs() > 0.002 || old.state != 0 {
+                            old.state = 0;
+                            old.fill = fill;
+                            slint::Model::set_row_data(self.lyrics_model.as_ref(), active_idx, old);
+                        }
                     }
-                }
-                let total = lines.len();
-                let win_start = active_idx.saturating_sub(4);
-                let win_end = (win_start + 9).min(total);
-                let win_start = win_end.saturating_sub(9);
-                let home_idx = active_idx - win_start;
-                if let Some(mut old_h) = slint::Model::row_data(self.home_lyrics_model.as_ref(), home_idx) {
-                    if (old_h.fill - fill).abs() > 0.002 || old_h.state != 0 {
-                        old_h.state = 0;
-                        old_h.fill = fill;
-                        slint::Model::set_row_data(self.home_lyrics_model.as_ref(), home_idx, old_h);
+                    let total = lines.len();
+                    let win_start = active_idx.saturating_sub(4);
+                    let win_end = (win_start + 9).min(total);
+                    let win_start = win_end.saturating_sub(9);
+                    let home_idx = active_idx - win_start;
+                    if let Some(mut old_h) = slint::Model::row_data(self.home_lyrics_model.as_ref(), home_idx) {
+                        if (old_h.fill - fill).abs() > 0.002 || old_h.state != 0 {
+                            old_h.state = 0;
+                            old_h.fill = fill;
+                            slint::Model::set_row_data(self.home_lyrics_model.as_ref(), home_idx, old_h);
+                        }
                     }
                 }
                 ui.set_active_lyric_index(out_active_idx);
@@ -1448,27 +1542,50 @@ impl AppState {
             }
         }
         let (synced, home_synced) = if self.current_lyrics.has_synced {
-            let active_idx = self
-                .current_lyrics
-                .lines
-                .partition_point(|e| e.start_ms <= now_ms)
-                .saturating_sub(1);
-            self.last_karaoke_active_idx.set(Some(active_idx));
-            out_active_idx = active_idx as i32;
-            let all: Vec<LyricLine> = self
-                .current_lyrics
-                .lines
+            let lines = &self.current_lyrics.lines;
+            let active_key: i32 = if lines.is_empty() || now_ms < lines[0].start_ms {
+                -1
+            } else {
+                lines
+                    .partition_point(|e| e.start_ms <= now_ms)
+                    .saturating_sub(1) as i32
+            };
+            let scroll_idx = active_key.max(0) as usize;
+            let gap_active = !reduced
+                && !lines.is_empty()
+                && (active_key < 0
+                    || (active_key as usize + 1 < lines.len()
+                        && lines[active_key as usize + 1]
+                            .start_ms
+                            .saturating_sub(lines[active_key as usize].end_ms)
+                            >= 4000
+                        && now_ms >= lines[active_key as usize].end_ms));
+            ui.set_karaoke_gap_active(gap_active);
+            let active_fill = if active_key >= 0 {
+                lines
+                    .get(active_key as usize)
+                    .map(|e| self.compute_line_fill(e, now_ms, active_key, reduced))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            self.last_karaoke_active_idx.set(Some(active_key));
+            self.last_karaoke_fill.set(active_fill);
+            self.last_karaoke_now_ms.set(now_ms);
+            out_active_idx = active_key.max(0);
+            let all: Vec<LyricLine> = lines
                 .iter()
                 .enumerate()
                 .map(|(i, e)| {
-                    let fill = if i < active_idx {
+                    let ii = i as i32;
+                    let fill = if active_key >= 0 && ii < active_key {
                         1.0
-                    } else if i == active_idx {
-                        e.fill_at(now_ms)
+                    } else if active_key >= 0 && ii == active_key {
+                        active_fill
                     } else {
                         0.0
                     };
-                    let diff = i as i32 - active_idx as i32;
+                    let diff = ii - active_key;
                     let state = match diff {
                         d if d <= -2 => -2,
                         -1 => -1,
@@ -1482,17 +1599,20 @@ impl AppState {
                         text: SharedString::from(e.text.as_str()),
                         state,
                         fill,
+                        has_word_sync: !e.words.is_empty(),
                     }
                 })
                 .collect();
             let total = all.len();
-            let win_start = active_idx.saturating_sub(4);
+            let win_start = scroll_idx.saturating_sub(4);
             let win_end = (win_start + 9).min(total);
             let win_start = win_end.saturating_sub(9);
             let home_win = all[win_start..win_end].to_vec();
             (all, home_win)
         } else {
             self.last_karaoke_active_idx.set(None);
+            self.last_karaoke_fill.set(0.0);
+            ui.set_karaoke_gap_active(false);
             (Vec::new(), Vec::new())
         };
 
@@ -1525,6 +1645,7 @@ impl AppState {
                             text: SharedString::from(e.text.as_str()),
                             state: -1,
                             fill: 0.0,
+                            has_word_sync: !e.words.is_empty(),
                         })
                         .collect()
                 } else {
@@ -1568,27 +1689,45 @@ impl AppState {
                 ui.set_has_backdrop(false);
             }
             let _ = disp;
-            let (wf48, wf76) = if cur.waveform_48.is_empty() {
-                (preview_waveform(&cur.key, 48), preview_waveform(&cur.key, 76))
-            } else {
-                (
-                    resample_waveform(&cur.waveform_48, 48),
-                    resample_waveform(&cur.waveform_48, 76),
-                )
-            };
-            ui.set_waveform_bars(ModelRc::new(VecModel::from(wf48)));
-            ui.set_bar_waveform_bars(ModelRc::new(VecModel::from(wf76)));
+            let wf_len = cur.waveform_48.len();
+            if self.last_ui_waveform_key.borrow().as_str() != cur.key.as_str()
+                || self.last_ui_waveform_len.get() != wf_len
+            {
+                let (wf48, wf76) = if cur.waveform_48.is_empty() {
+                    (preview_waveform(&cur.key, 48), preview_waveform(&cur.key, 76))
+                } else {
+                    (
+                        resample_waveform(&cur.waveform_48, 48),
+                        resample_waveform(&cur.waveform_48, 76),
+                    )
+                };
+                ui.set_waveform_bars(ModelRc::new(VecModel::from(wf48)));
+                ui.set_bar_waveform_bars(ModelRc::new(VecModel::from(wf76)));
+                *self.last_ui_waveform_key.borrow_mut() = cur.key.clone();
+                self.last_ui_waveform_len.set(wf_len);
+            }
             let dur_ms = (cur.duration_secs.max(1) as u64) * 1000;
             let pos_ms = self.audio.position_ms();
             ui.set_progress((pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0));
-            ui.set_current_time(SharedString::from(format_time((pos_ms / 1000) as i32)));
+            let pos_s = (pos_ms / 1000) as i32;
+            if self.last_ui_time_secs.get() != pos_s {
+                self.last_ui_time_secs.set(pos_s);
+                ui.set_current_time(SharedString::from(format_time(pos_s)));
+            }
         } else {
             ui.set_has_current_track(false);
             ui.set_has_backdrop(false);
-            ui.set_waveform_bars(ModelRc::new(VecModel::from(vec![0.24f32; 48])));
-            ui.set_bar_waveform_bars(ModelRc::new(VecModel::from(vec![0.24f32; 76])));
+            if !self.last_ui_waveform_key.borrow().is_empty() {
+                ui.set_waveform_bars(ModelRc::new(VecModel::from(vec![0.24f32; 48])));
+                ui.set_bar_waveform_bars(ModelRc::new(VecModel::from(vec![0.24f32; 76])));
+                self.last_ui_waveform_key.borrow_mut().clear();
+                self.last_ui_waveform_len.set(0);
+            }
             ui.set_progress(0.0);
-            ui.set_current_time(SharedString::from("0:00"));
+            if self.last_ui_time_secs.get() != 0 {
+                self.last_ui_time_secs.set(0);
+                ui.set_current_time(SharedString::from("0:00"));
+            }
         }
 
         ui.set_is_playing(self.is_playing);
@@ -1947,6 +2086,9 @@ impl AppState {
     fn navigate_to(&mut self, page: i32) {
         if self.active_page == page {
             return;
+        }
+        if self.active_page == 3 && page != 3 {
+            self.saved_session_pinned.clear();
         }
         self.active_page = page;
         if self.nav_index + 1 < self.nav_history.len() {
@@ -2315,17 +2457,17 @@ impl AppState {
             let mut h = self
                 .wave_session_seed
                 .wrapping_add(cur_idx as u64)
+                .wrapping_add(self.wave_played_keys.len() as u64)
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            let mut offset = 1 + ((h >> 33) as usize % (list.len() - 1));
-            for _ in 0..list.len() {
+            for _ in 0..list.len() * 2 {
+                let offset = 1 + ((h >> 33) as usize % (list.len() - 1));
                 let idx = (cur_idx + offset) % list.len();
                 let cand = &list[idx];
                 if Some(cand.as_str()) != cur && !self.wave_played_keys.contains(cand) {
                     return Some(cand.clone());
                 }
-                h = h.wrapping_mul(6364136223846793005).wrapping_add(1);
-                offset = 1 + ((offset + 1) % (list.len() - 1));
+                h = h.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             }
             list.iter()
                 .skip(cur_idx + 1)
@@ -2380,7 +2522,7 @@ thread_local! {
     static ALBUM_RESULTS: RefCell<Vec<(u64, Result<AlbumPageData, String>)>> = RefCell::new(Vec::new());
     static FCK_RESULTS: RefCell<Vec<(u64, Result<(), String>)>> = RefCell::new(Vec::new());
     static AUTH_RESULTS: RefCell<Vec<AuthResultMsg>> = RefCell::new(Vec::new());
-    static WAVEFORM_RESULTS: RefCell<Vec<(String, Vec<f32>, i32)>> = RefCell::new(Vec::new());
+    static WAVEFORM_RESULTS: RefCell<Vec<(String, Vec<f32>, Vec<f32>, i32)>> = RefCell::new(Vec::new());
     static PLAYLIST_IMPORT_RESULTS: RefCell<Vec<Result<(String, Vec<Track>), String>>> =
         RefCell::new(Vec::new());
     static STREAM_RESOLVE_RESULTS: RefCell<Vec<(u64, String, Result<ResolvedStream, String>)>> =
@@ -2447,13 +2589,14 @@ fn begin_remote_stream(
     ext: String,
     allow_cache: bool,
 ) {
-    let (http, cache, rt, sb) = {
+    let (http, cache, rt, sb, wf_gen_arc, wf_gen) = {
         let mut s = st.borrow_mut();
         if let Some(old) = s.active_stream_buf.take() {
             old.cancel();
         }
         let sb = StreamBuffer::new(None);
         s.active_stream_buf = Some(Arc::clone(&sb));
+        let wf_gen = s.waveform_gen.fetch_add(1, Ordering::SeqCst) + 1;
         s.audio.send(AudioCmd::Play(AudioSourceInput::Streaming {
             track_key: track_key.clone(),
             stream: Arc::clone(&sb),
@@ -2464,12 +2607,14 @@ fn begin_remote_stream(
             s.cache.clone(),
             Arc::clone(&s.rt),
             sb,
+            Arc::clone(&s.waveform_gen),
+            wf_gen,
         )
     };
     let ui_w = ui.as_weak();
     rt.spawn(async move {
         use futures_stream_helper::download_into_buffer;
-        download_into_buffer(http, url, sb, allow_cache, cache, track_key, ext, ui_w).await;
+        download_into_buffer(http, url, sb, allow_cache, cache, track_key, ext, ui_w, wf_gen_arc, wf_gen).await;
     });
 }
 
@@ -2512,6 +2657,12 @@ fn start_playing_track(
             s.clear_lyrics_preview_state();
         }
         s.current_key = Some(tr.key.clone());
+        s.current_vocal_env.clear();
+        s.last_karaoke_active_idx.set(None);
+        s.last_karaoke_fill.set(0.0);
+        s.last_karaoke_now_ms.set(0);
+        s.lyrics_offset_ms = 0;
+        s.lyrics_offset_pair.clear();
         s.is_playing = true;
         let buffering_now = tr.local_path.is_none() && !tr.cached;
         s.is_buffering = buffering_now;
@@ -2604,16 +2755,30 @@ fn start_playing_track(
 
     if let Some(lp) = local_path {
         let ext = path_ext(&lp).unwrap_or_else(|| track.codec.clone());
+        let wf_path = lp.clone();
+        let wf_key = track.key.clone();
+        let wf_ext = ext.clone();
+        let (wf_gen_arc, wf_gen) = {
+            let s = st.borrow();
+            let g = s.waveform_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            (Arc::clone(&s.waveform_gen), g)
+        };
+        std::thread::spawn(move || {
+            if let Some((peaks_48, vocal_env, dur)) =
+                audio::compute_file_waveform_and_vocal(&wf_path, &wf_ext, Some((&wf_gen_arc, wf_gen)))
+            {
+                let _ = slint::invoke_from_event_loop(move || {
+                    WAVEFORM_RESULTS.with(|wr| wr.borrow_mut().push((wf_key, peaks_48, vocal_env, dur)));
+                });
+            }
+        });
         st.borrow().audio.send(AudioCmd::Play(AudioSourceInput::LocalFile {
             track_key: track.key.clone(),
             path: lp,
             ext,
         }));
     } else if track.source == "yandex" {
-        let (sources, cache_enabled) = {
-            let s = st.borrow();
-            (s.sources.clone(), s.cache.is_enabled())
-        };
+        let sources = st.borrow().sources.clone();
         if let Some(url) = sources.fck_replacement(&track.source_id) {
             let ext = infer_audio_ext_from_url(&url);
             {
@@ -2624,13 +2789,29 @@ fn start_playing_track(
             begin_remote_stream(st, ui, track.key.clone(), url, ext, false);
         } else if let Some(cp) = cached_path {
             let ext = path_ext(&cp).unwrap_or_else(|| track.codec.clone());
+            let wf_path = cp.clone();
+            let wf_key = track.key.clone();
+            let wf_ext = ext.clone();
+            let (wf_gen_arc, wf_gen) = {
+                let s = st.borrow();
+                let g = s.waveform_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                (Arc::clone(&s.waveform_gen), g)
+            };
+            std::thread::spawn(move || {
+                if let Some((peaks_48, vocal_env, dur)) =
+                    audio::compute_file_waveform_and_vocal(&wf_path, &wf_ext, Some((&wf_gen_arc, wf_gen)))
+                {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        WAVEFORM_RESULTS.with(|wr| wr.borrow_mut().push((wf_key, peaks_48, vocal_env, dur)));
+                    });
+                }
+            });
             st.borrow().audio.send(AudioCmd::Play(AudioSourceInput::LocalFile {
                 track_key: track.key.clone(),
                 path: cp,
                 ext,
             }));
         } else {
-            let _ = cache_enabled;
             {
                 let mut s = st.borrow_mut();
                 s.audio.send(AudioCmd::Stop);
@@ -2708,6 +2889,8 @@ mod futures_stream_helper {
         track_key: String,
         ext: String,
         ui_w: slint::Weak<MainWindow>,
+        wf_gen_arc: Arc<AtomicU64>,
+        wf_gen: u64,
     ) {
         let mut resp = match tokio::time::timeout(Duration::from_secs(10), http.get(&url).send()).await {
             Ok(Ok(r)) => r,
@@ -2750,9 +2933,11 @@ mod futures_stream_helper {
             let wf_key = track_key.clone();
             let wf_ext = ext.clone();
             std::thread::spawn(move || {
-                if let Some((peaks_48, dur)) = audio::compute_bytes_rms_waveform(wf_bytes, &wf_ext) {
+                if let Some((peaks_48, vocal_env, dur)) =
+                    audio::compute_bytes_waveform_and_vocal(wf_bytes, &wf_ext, Some((&wf_gen_arc, wf_gen)))
+                {
                     let _ = slint::invoke_from_event_loop(move || {
-                        WAVEFORM_RESULTS.with(|wr| wr.borrow_mut().push((wf_key, peaks_48, dur)));
+                        WAVEFORM_RESULTS.with(|wr| wr.borrow_mut().push((wf_key, peaks_48, vocal_env, dur)));
                     });
                 }
             });
@@ -2870,6 +3055,14 @@ fn trigger_lyrics_fetch(st: &Rc<RefCell<AppState>>, _ui: &MainWindow, track: &Tr
             return;
         }
         s.lyrics_track_key = Some(track.key.clone());
+        let saved_offset = s
+            .db
+            .get_setting(&format!("lyric_offset::{}", pair))
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+            .clamp(-10_000, 10_000);
+        s.lyrics_offset_ms = saved_offset;
+        s.lyrics_offset_pair = pair.clone();
         if let Some(lp) = track.local_path.as_deref().map(PathBuf::from).filter(|p| p.exists()) {
             if let Some(local_lyr) = read_local_lyrics(&lp, disp.duration_secs) {
                 s.current_lyrics = local_lyr;
@@ -3136,8 +3329,6 @@ fn main() -> Result<(), slint::PlatformError> {
         let _ = fs::write(&panic_log, format!("{}\n", info));
     }));
 
-    lower_process_priority();
-
     let db = Database::open(&app_dir.join("FckYandex.db")).expect("SQLite open failed");
     let like_order = db.load_like_order();
     let cache = DiskCache::new(&app_dir);
@@ -3206,12 +3397,9 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_cache_enabled(saved_cache_enabled);
     ui.set_cache_limit_gb(saved_cache_limit_gb as i32);
     ui.set_bg_theme(SharedString::from(saved_bg_theme.as_str()));
-    ui.set_theme_preview_bonbon(decode_embedded_image(THEME_BONBON_WEBP));
-    ui.set_theme_preview_sugar(decode_embedded_image(THEME_SUGAR_WEBP));
-    ui.set_theme_preview_night(decode_embedded_image(THEME_NIGHT_WEBP));
-    ui.set_theme_preview_carbon(decode_embedded_image(THEME_CARBON_WEBP));
-    ui.set_theme_preview_midnight(decode_embedded_image(THEME_MIDNIGHT_WEBP));
-    ui.set_sugar_cloud_bg(decode_embedded_image(THEME_SUGAR_SKY_WEBP));
+    if saved_bg_theme == "sugar-cloud" {
+        ui.set_sugar_cloud_bg(decode_embedded_image(THEME_SUGAR_SKY_WEBP));
+    }
 
     let saved_mute_hk = load_saved_hotkey("mute");
     let saved_prev_hk = load_saved_hotkey("prev");
@@ -3287,6 +3475,19 @@ fn main() -> Result<(), slint::PlatformError> {
         preview_lyrics_status: String::new(),
         preview_lyrics_gen: Arc::new(AtomicU64::new(0)),
         last_karaoke_active_idx: std::cell::Cell::new(None),
+        last_karaoke_fill: std::cell::Cell::new(0.0),
+        last_karaoke_now_ms: std::cell::Cell::new(0),
+        lyrics_offset_ms: 0,
+        lyrics_offset_pair: String::new(),
+        last_ui_offset_ms: std::cell::Cell::new(None),
+        last_ui_time_secs: std::cell::Cell::new(-1),
+        last_ui_waveform_key: RefCell::new(String::new()),
+        last_ui_waveform_len: std::cell::Cell::new(0),
+        cached_cache_bytes: std::cell::Cell::new(0),
+        cache_stats_dirty: std::cell::Cell::new(true),
+        theme_previews_loaded: std::cell::Cell::new(false),
+        current_vocal_env: Vec::new(),
+        waveform_gen: Arc::new(AtomicU64::new(0)),
         active_stream_buf: None,
         prefetched_key: None,
         search_gen: Arc::new(AtomicU64::new(0)),
@@ -3296,6 +3497,7 @@ fn main() -> Result<(), slint::PlatformError> {
         is_buffering: false,
         buffering_started_at: None,
         like_order,
+        saved_session_pinned: HashMap::new(),
         is_shuffle: false,
         is_repeat: false,
         volume: saved_vol,
@@ -3689,7 +3891,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             ended_auto = true;
                         }
                     }
-                    AudioEvent::Error { track_key, message } => {
+                    AudioEvent::Error { track_key, kind: err_kind, message } => {
                         enum FallbackKind {
                             FckMirror(String),
                             FckToOriginal(String),
@@ -3704,12 +3906,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             if let Some(sb) = s.active_stream_buf.take() {
                                 sb.cancel();
                             }
-                            let is_codec_err = message.contains("аудиоформат")
-                                || message.contains("Ошибка декодирования")
-                                || message.contains("Ошибка декодера")
-                                || message.contains("unsupported feature")
-                                || message.contains("aac:")
-                                || message.contains("Повреждённый аудиопоток");
+                            let is_codec_err = err_kind == AudioErrorKind::Codec;
                             if is_codec_err {
                                 if let Some(cp) = s.db.get_cache_file(&track_key) {
                                     let _ = fs::remove_file(&cp);
@@ -3891,6 +4088,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         let mut s = st.borrow_mut();
                         s.images.inflight.remove(&k);
                         s.images.insert(k, loaded);
+                        s.cache_stats_dirty.set(true);
                         dirty = true;
                         continue;
                     }
@@ -3911,6 +4109,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(t) = s.tracks.get_mut(&k) {
                     t.cached = true;
                 }
+                s.cache_stats_dirty.set(true);
                 dirty = true;
             }
 
@@ -4470,9 +4669,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             }
 
-            let wf_msgs: Vec<(String, Vec<f32>, i32)> =
+            let wf_msgs: Vec<(String, Vec<f32>, Vec<f32>, i32)> =
                 WAVEFORM_RESULTS.with(|wr| wr.borrow_mut().drain(..).collect());
-            for (wk, peaks_48, dur) in wf_msgs {
+            for (wk, peaks_48, vocal_env, dur) in wf_msgs {
                 let mut s = st.borrow_mut();
                 if let Some(t) = s.tracks.get_mut(&wk) {
                     t.waveform_48 = peaks_48.clone();
@@ -4484,6 +4683,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     s.db.update_track_waveform_and_gain(&wk, &peaks_48, gain, dur);
                 }
                 if s.current_key.as_deref() == Some(wk.as_str()) {
+                    if !vocal_env.is_empty() {
+                        s.current_vocal_env = vocal_env;
+                    }
                     dirty = true;
                 }
             }
@@ -4710,7 +4912,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 let dur_ms = (cur.duration_secs.max(1) as u64) * 1000;
                 let pos_ms = s.audio.position_ms();
                 w.set_progress((pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0));
-                w.set_current_time(SharedString::from(format_time((pos_ms / 1000) as i32)));
+                let pos_s = (pos_ms / 1000) as i32;
+                if s.last_ui_time_secs.get() != pos_s {
+                    s.last_ui_time_secs.set(pos_s);
+                    w.set_current_time(SharedString::from(format_time(pos_s)));
+                }
             }
         });
     }
@@ -4736,8 +4942,24 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(cur) = s.current_track() {
                 let dur_ms = (cur.duration_secs.max(1) as u64) * 1000;
                 let pos_ms = s.audio.position_ms();
+                let reduced = w.global::<Theme>().get_reduced_motion();
+                if reduced {
+                    w.set_vocal_energy(0.0);
+                    w.set_vocal_onset(0.0);
+                    w.set_bass_energy(0.0);
+                    w.set_karaoke_gap_active(false);
+                } else {
+                    let vt = s.audio.vocal_telemetry();
+                    w.set_vocal_energy(vt.vocal_energy);
+                    w.set_vocal_onset(vt.vocal_onset);
+                    w.set_bass_energy(vt.bass_energy);
+                }
                 w.set_progress((pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0));
-                w.set_current_time(SharedString::from(format_time((pos_ms / 1000) as i32)));
+                let pos_s = (pos_ms / 1000) as i32;
+                if s.last_ui_time_secs.get() != pos_s {
+                    s.last_ui_time_secs.set(pos_s);
+                    w.set_current_time(SharedString::from(format_time(pos_s)));
+                }
                 s.sync_lyrics_models(&w, false);
             }
         });
@@ -4750,6 +4972,10 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut s = st.borrow_mut();
             s.navigate_to(page);
             if let Some(w) = ui_w.upgrade() {
+                if s.active_page == 6 {
+                    s.ensure_theme_previews_loaded(&w);
+                    s.cache_stats_dirty.set(true);
+                }
                 s.ensure_covers_loaded(w.as_weak(), &st);
                 s.refresh_ui(&w);
             }
@@ -4764,6 +4990,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 s.nav_index -= 1;
                 s.active_page = s.nav_history[s.nav_index];
                 if let Some(w) = ui_w.upgrade() {
+                    if s.active_page == 6 {
+                        s.ensure_theme_previews_loaded(&w);
+                        s.cache_stats_dirty.set(true);
+                    }
                     s.ensure_covers_loaded(w.as_weak(), &st);
                     s.refresh_ui(&w);
                 }
@@ -4779,6 +5009,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 s.nav_index += 1;
                 s.active_page = s.nav_history[s.nav_index];
                 if let Some(w) = ui_w.upgrade() {
+                    if s.active_page == 6 {
+                        s.ensure_theme_previews_loaded(&w);
+                        s.cache_stats_dirty.set(true);
+                    }
                     s.ensure_covers_loaded(w.as_weak(), &st);
                     s.refresh_ui(&w);
                 }
@@ -4966,6 +5200,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     s.refresh_ui(&w);
                     Ok(title)
                 } else {
+                    let was_liked = s.tracks.get(&k).map(|t| t.liked).unwrap_or(false);
                     let Some((title, artist, genre)) = s.tracks.get_mut(&k).map(|t| {
                         t.disliked = true;
                         t.liked = false;
@@ -4985,7 +5220,10 @@ fn main() -> Result<(), slint::PlatformError> {
                             ct.liked = false;
                         }
                     }
-                    s.like_order.remove(&k);
+                    let prev_ord = s.like_order.remove(&k);
+                    if s.active_page == 3 && was_liked {
+                        s.saved_session_pinned.insert(k.clone(), prev_ord.unwrap_or((0, 0, 0)));
+                    }
                     let _ = s.db.set_dislike(&k, &artist, &genre, true);
                     if s.playback_ctx == PlaybackContext::Wave {
                         if let Some(t) = s.tracks.get(&k) {
@@ -5003,23 +5241,15 @@ fn main() -> Result<(), slint::PlatformError> {
                     s.last_blocked_artist = None;
                     s.last_disliked = Some((k.clone(), Some(k.clone())));
                     s.remove_from_wave(&k, Some(&artist));
-                    let nk = s.next_track_key();
-                    Err((title, nk))
+                    s.refresh_ui(&w);
+                    Err(title)
                 }
             };
             match result {
                 Ok(title) => {
                     show_toast(&w, &tt, &format!("«{}» убрано из «Не нравится»", title), false);
                 }
-                Err((title, next_k)) => {
-                    if let Some(nk) = next_k {
-                        start_playing_track(&st, &w, &tt, nk, false, false);
-                    } else {
-                        st.borrow().audio.send(AudioCmd::Stop);
-                        st.borrow_mut().current_key = None;
-                        st.borrow_mut().is_playing = false;
-                        st.borrow().refresh_ui(&w);
-                    }
+                Err(title) => {
                     show_toast(&w, &tt, &format!("«{}» скрыт из «Моей волны»", title), true);
                 }
             }
@@ -5205,6 +5435,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     Ok(title)
                 } else {
                     let is_cur = s.current_key.as_deref() == Some(k.as_str());
+                    let was_liked = s.tracks.get(&k).map(|t| t.liked).unwrap_or(false);
                     let Some((title, artist, genre)) = s.tracks.get_mut(&k).map(|t| {
                         t.disliked = true;
                         t.liked = false;
@@ -5224,7 +5455,10 @@ fn main() -> Result<(), slint::PlatformError> {
                             ct.liked = false;
                         }
                     }
-                    s.like_order.remove(&k);
+                    let prev_ord = s.like_order.remove(&k);
+                    if s.active_page == 3 && was_liked {
+                        s.saved_session_pinned.insert(k.clone(), prev_ord.unwrap_or((0, 0, 0)));
+                    }
                     let _ = s.db.set_dislike(&k, &artist, &genre, true);
                     if s.playback_ctx == PlaybackContext::Wave {
                         if let Some(t) = s.tracks.get(&k) {
@@ -5242,27 +5476,15 @@ fn main() -> Result<(), slint::PlatformError> {
                     s.last_blocked_artist = None;
                     s.last_disliked = Some((k.clone(), if is_cur { Some(k.clone()) } else { None }));
                     s.remove_from_wave(&k, Some(&artist));
-                    let nk = if is_cur { s.next_track_key() } else { None };
-                    Err((is_cur, title, nk))
+                    s.refresh_ui(&w);
+                    Err(title)
                 }
             };
             match result {
                 Ok(title) => {
                     show_toast(&w, &tt, &format!("«{}» убрано из «Не нравится»", title), false);
                 }
-                Err((is_current, title, next_k)) => {
-                    if is_current {
-                        if let Some(nk) = next_k {
-                            start_playing_track(&st, &w, &tt, nk, false, false);
-                        } else {
-                            st.borrow().audio.send(AudioCmd::Stop);
-                            st.borrow_mut().current_key = None;
-                            st.borrow_mut().is_playing = false;
-                            st.borrow().refresh_ui(&w);
-                        }
-                    } else {
-                        st.borrow().refresh_ui(&w);
-                    }
+                Err(title) => {
                     show_toast(&w, &tt, &format!("«{}» скрыт из «Моей волны»", title), true);
                 }
             }
@@ -5691,19 +5913,26 @@ fn main() -> Result<(), slint::PlatformError> {
             w.set_current_time(SharedString::from(format_time((target_ms / 1000) as i32)));
         });
     }
+    let volume_save_timer = Rc::new(Timer::default());
     {
         let st = Rc::clone(&state);
         let ui_w = ui.as_weak();
+        let vt = Rc::clone(&volume_save_timer);
         ui.on_set_volume(move |v| {
             let clamped = v.clamp(0.0, 1.0);
-            let mut s = st.borrow_mut();
-            s.volume = clamped;
-            s.is_muted = clamped < 0.005;
-            s.audio.send(AudioCmd::SetVolume(clamped));
-            s.audio.send(AudioCmd::SetMuted(s.is_muted));
-            s.db.set_setting("volume", &format!("{:.3}", clamped));
-            let muted = s.is_muted;
-            drop(s);
+            let muted = {
+                let mut s = st.borrow_mut();
+                s.volume = clamped;
+                s.is_muted = clamped < 0.005;
+                s.audio.send(AudioCmd::SetVolume(clamped));
+                s.audio.send(AudioCmd::SetMuted(s.is_muted));
+                s.is_muted
+            };
+            let st_save = Rc::clone(&st);
+            vt.start(TimerMode::SingleShot, Duration::from_millis(350), move || {
+                let vol = st_save.borrow().volume;
+                st_save.borrow().db.set_setting("volume", &format!("{:.3}", vol));
+            });
             if let Some(w) = ui_w.upgrade() {
                 w.set_volume(clamped);
                 w.set_is_muted(muted);
@@ -5889,6 +6118,8 @@ fn main() -> Result<(), slint::PlatformError> {
             {
                 let mut s = st.borrow_mut();
                 s.genre_idx = next;
+                s.wave_fetched_keys.clear();
+                s.wave_fetched_order.clear();
                 s.rebuild_wave_ranking();
             }
             if let Some(w) = ui_w.upgrade() {
@@ -5962,8 +6193,47 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let st = Rc::clone(&state);
+        let ui_w = ui.as_weak();
         ui.on_toggle_reduced_motion(move |v| {
             st.borrow().db.set_bool_setting("reduced_motion", v);
+            if let Some(w) = ui_w.upgrade() {
+                w.global::<Theme>().set_reduced_motion(v);
+                if v {
+                    w.set_vocal_energy(0.0);
+                    w.set_vocal_onset(0.0);
+                    w.set_bass_energy(0.0);
+                    w.set_karaoke_gap_active(false);
+                }
+                st.borrow().sync_lyrics_models(&w, false);
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let ui_w = ui.as_weak();
+        ui.on_adjust_lyrics_offset(move |delta_ms| {
+            let mut s = st.borrow_mut();
+            let new_off = if delta_ms == 0 {
+                0
+            } else {
+                (s.lyrics_offset_ms + delta_ms as i64).clamp(-10_000, 10_000)
+            };
+            s.lyrics_offset_ms = new_off;
+            if s.lyrics_offset_pair.is_empty() {
+                if let Some(cur) = s.current_track().cloned() {
+                    let (disp, _) = s.sources.display_track(&cur);
+                    s.lyrics_offset_pair = canonical_pair_key(&disp.title, &disp.artist);
+                }
+            }
+            if !s.lyrics_offset_pair.is_empty() {
+                let k = format!("lyric_offset::{}", s.lyrics_offset_pair);
+                s.db.set_setting(&k, &new_off.to_string());
+            }
+            s.last_karaoke_active_idx.set(None);
+            drop(s);
+            if let Some(w) = ui_w.upgrade() {
+                st.borrow().sync_lyrics_models(&w, false);
+            }
         });
     }
     {
@@ -6148,7 +6418,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             let payload = serde_json::json!({
                 "app": "FckYandex",
-                "version": "3.1.1",
+                "version": env!("CARGO_PKG_VERSION"),
                 "count": snapshot.len(),
                 "tracks": snapshot,
             });
@@ -6373,6 +6643,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_clear_cache(move || {
             let mut s = st.borrow_mut();
             s.cache.clear_all(&s.db);
+            s.cache_stats_dirty.set(true);
             s.images.clear();
             for t in s.tracks.values_mut() {
                 t.cached = false;
@@ -6414,6 +6685,7 @@ fn main() -> Result<(), slint::PlatformError> {
             save_setting("cache_limit_gb", &clamped.to_string());
             let mut s = st.borrow_mut();
             s.cache.set_limit_gb(clamped);
+            s.cache_stats_dirty.set(true);
             let evicted = s.cache.evict_lru_to_fit(&s.db, 0, None);
             for ek in evicted {
                 if let Some(et) = s.tracks.get_mut(&ek) {
@@ -6433,6 +6705,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_toggle_cache_enabled(move |v| {
             save_setting("cache_enabled", if v { "1" } else { "0" });
             st.borrow().cache.set_enabled(v);
+            st.borrow().cache_stats_dirty.set(true);
             if let Some(w) = ui_w.upgrade() {
                 st.borrow().refresh_ui(&w);
                 show_toast(
@@ -6450,6 +6723,11 @@ fn main() -> Result<(), slint::PlatformError> {
             let theme_id = id.to_string();
             save_setting("bg_theme", &theme_id);
             if let Some(w) = ui_w.upgrade() {
+                if theme_id == "sugar-cloud" {
+                    w.set_sugar_cloud_bg(decode_embedded_image(THEME_SUGAR_SKY_WEBP));
+                } else {
+                    w.set_sugar_cloud_bg(Image::default());
+                }
                 w.set_bg_theme(id);
             }
         });
@@ -6837,11 +7115,13 @@ fn main() -> Result<(), slint::PlatformError> {
                             keep.insert(format!("fck_{}", cur.key));
                         }
                         s.images.shrink_for_tray(&keep);
+                        s.db.checkpoint_wal();
                         s.db.shrink_memory();
                     }
                     let _ = w.hide();
                     trim_process_memory();
                 } else {
+                    st.borrow().db.checkpoint_wal();
                     st.borrow().audio.send(AudioCmd::Stop);
                     let _ = slint::quit_event_loop();
                 }
@@ -6863,6 +7143,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             keep.insert(format!("fck_{}", cur.key));
                         }
                         s.images.shrink_for_tray(&keep);
+                        s.db.checkpoint_wal();
                         s.db.shrink_memory();
                     }
                     let _ = w.hide();
@@ -6870,6 +7151,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
             }
+            st.borrow().db.checkpoint_wal();
             st.borrow().audio.send(AudioCmd::Stop);
             let _ = slint::quit_event_loop();
             slint::CloseRequestResponse::HideWindow

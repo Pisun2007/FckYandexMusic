@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" role="img" aria-label="Потребление оперативной памяти FckYandex">
+  <defs>
+    <linearGradient id="bgMain" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#130d15"/>
+      <stop offset="50%" stop-color="#0b0d12"/>
+      <stop offset="100%" stop-color="#081412"/>
+    </linearGradient>
+    <radialGradient id="glowRed" cx="18%" cy="22%" r="48%">
+      <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#f43f5e" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowGreen" cx="80%" cy="22%" r="48%">
+      <stop offset="0%" stop-color="#22c55e" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#22c55e" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cardRed" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#26121b" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#120c12" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="cardGreen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d231b" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#0b1412" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="barRed" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f43f5e"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>
+    <linearGradient id="barGreen" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="1196" height="516" rx="26" fill="url(#bgMain)" stroke="#2b2d34" stroke-width="2"/>
+  <rect x="2" y="2" width="1196" height="516" rx="26" fill="url(#glowRed)"/>
+  <rect x="2" y="2" width="1196" height="516" rx="26" fill="url(#glowGreen)"/>
+
+  <g transform="translate(46,38)">
+    <rect x="0" y="0" width="54" height="54" rx="13" fill="#09070b" stroke="#2d2630" stroke-width="1.5"/>
+    <path d="M27 7 L29.5 19 L39 10 L33 22 L46 19 L35 27 L47 33 L34 32 L40 44 L30 35 L27 47 L24 35 L14 44 L20 32 L7 33 L19 27 L8 19 L21 22 L15 10 L24.5 19 Z" fill="#f43f5e"/>
+    <text x="72" y="26" fill="#f7f6fa" font-family="Segoe UI, Arial, sans-serif" font-size="25" font-weight="700">FckYandex</text>
+    <text x="72" y="48" fill="#a1a1aa" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="500">Потребление оперативной памяти</text>
+    <text x="1108" y="26" text-anchor="end" fill="#a1a1aa" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="500">Windows 11 · v4.0.0</text>
+  </g>
+
+  <g transform="translate(46,120)">
+    <rect x="0" y="0" width="530" height="190" rx="18" fill="url(#cardRed)" stroke="#882841" stroke-width="1.6"/>
+    <circle cx="30" cy="36" r="5" fill="#f43f5e"/>
+    <text x="46" y="41" fill="#e4e4e7" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700" letter-spacing="0.6">ВНЕ ТРЕЯ · ОТКРЫТОЕ ОКНО</text>
+    <text x="26" y="114" fill="#f7f6fa" font-family="Segoe UI, Arial, sans-serif" font-size="60" font-weight="800">121,2</text>
+    <text x="192" y="114" fill="#a1a1aa" font-family="Segoe UI, Arial, sans-serif" font-size="24" font-weight="700">МБ</text>
+    <text x="26" y="144" fill="#a1a1aa" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="500">0% ЦП · интерфейс и плеер</text>
+    <rect x="26" y="160" width="478" height="10" rx="5" fill="#2a1d24"/>
+    <rect x="26" y="160" width="478" height="10" rx="5" fill="url(#barRed)"/>
+  </g>
+
+  <g transform="translate(600,215)">
+    <circle cx="0" cy="0" r="24" fill="#111318" stroke="#3f444e" stroke-width="1.5"/>
+    <path d="M-8 0 L8 0 M2 -6 L8 0 L2 6" fill="none" stroke="#e4e4e7" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <g transform="translate(624,120)">
+    <rect x="0" y="0" width="530" height="190" rx="18" fill="url(#cardGreen)" stroke="#1f7a53" stroke-width="1.6"/>
+    <circle cx="30" cy="36" r="5" fill="#22c55e"/>
+    <text x="46" y="41" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700" letter-spacing="0.6">СВЁРНУТО В ТРЕЙ</text>
+    <rect x="380" y="20" width="124" height="30" rx="15" fill="#123a29" stroke="#22c55e" stroke-opacity="0.55" stroke-width="1.2"/>
+    <text x="442" y="40" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">−98% · ×42</text>
+    <text x="26" y="114" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="60" font-weight="800">2,9</text>
+    <text x="128" y="114" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="24" font-weight="700">МБ</text>
+    <text x="26" y="144" fill="#9ca3af" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="500">0% ЦП · в фоне</text>
+    <rect x="26" y="160" width="478" height="10" rx="5" fill="#182421"/>
+    <rect x="26" y="160" width="18" height="10" rx="5" fill="url(#barGreen)"/>
+  </g>
+
+  <g transform="translate(46,336)">
+    <rect x="0" y="0" width="1108" height="148" rx="16" fill="#0d0f14" fill-opacity="0.9" stroke="#2a2d35" stroke-width="1.4"/>
+    <text x="28" y="30" fill="#8b8e99" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="700" letter-spacing="0.8">СОСТОЯНИЕ</text>
+    <text x="345" y="30" fill="#8b8e99" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="700" letter-spacing="0.8">ПРОЦЕСС</text>
+    <text x="795" y="30" text-anchor="middle" fill="#8b8e99" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="700" letter-spacing="0.8">ЦП</text>
+    <text x="975" y="30" text-anchor="middle" fill="#8b8e99" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="700" letter-spacing="0.8">ПАМЯТЬ</text>
+    <line x1="20" y1="44" x2="1088" y2="44" stroke="#22252c" stroke-width="1"/>
+
+    <circle cx="34" cy="74" r="4.5" fill="#f43f5e"/>
+    <text x="54" y="70" fill="#f4f4f5" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">Вне трея</text>
+    <text x="54" y="88" fill="#8b8e99" font-family="Segoe UI, Arial, sans-serif" font-size="13">Окно открыто</text>
+    <g transform="translate(345,58)">
+      <rect x="0" y="0" width="32" height="32" rx="8" fill="#09070b" stroke="#2d2630" stroke-width="1"/>
+      <path d="M16 4 L17.5 11 L23 6 L19.5 13 L27 11 L21 16 L28 19.5 L20.5 19 L24 26 L18 21 L16 28 L14 21 L8 26 L11.5 19 L4 19.5 L11 16 L5 11 L12.5 13 L9 6 L14.5 11 Z" fill="#f43f5e"/>
+      <text x="44" y="21" fill="#f4f4f5" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">FckYandex</text>
+    </g>
+    <rect x="748" y="57" width="94" height="34" rx="9" fill="#171920" stroke="#2b2e38" stroke-width="1"/>
+    <text x="795" y="79" text-anchor="middle" fill="#f4f4f5" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">0%</text>
+    <rect x="875" y="57" width="200" height="34" rx="9" fill="#2c1520" stroke="#882841" stroke-width="1.2"/>
+    <text x="975" y="79" text-anchor="middle" fill="#fda4af" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">121,2 МБ</text>
+
+    <line x1="20" y1="100" x2="1088" y2="100" stroke="#1e2128" stroke-width="1"/>
+
+    <circle cx="34" cy="124" r="4.5" fill="#22c55e"/>
+    <text x="54" y="121" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">В трее</text>
+    <text x="54" y="138" fill="#8b8e99" font-family="Segoe UI, Arial, sans-serif" font-size="13">Свёрнуто в фон</text>
+    <g transform="translate(345,109)">
+      <rect x="0" y="0" width="32" height="32" rx="8" fill="#09070b" stroke="#2d2630" stroke-width="1"/>
+      <path d="M16 4 L17.5 11 L23 6 L19.5 13 L27 11 L21 16 L28 19.5 L20.5 19 L24 26 L18 21 L16 28 L14 21 L8 26 L11.5 19 L4 19.5 L11 16 L5 11 L12.5 13 L9 6 L14.5 11 Z" fill="#f43f5e"/>
+      <text x="44" y="21" fill="#f4f4f5" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">FckYandex</text>
+    </g>
+    <rect x="748" y="108" width="94" height="32" rx="9" fill="#171920" stroke="#2b2e38" stroke-width="1"/>
+    <text x="795" y="129" text-anchor="middle" fill="#f4f4f5" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">0%</text>
+    <rect x="875" y="108" width="200" height="32" rx="9" fill="#102b20" stroke="#1f7a53" stroke-width="1.2"/>
+    <text x="975" y="129" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">2,9 МБ</text>
+  </g>
+</svg>

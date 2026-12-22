@@ -152,6 +152,12 @@ export component MainWindow inherits Window {
     in property <int> active-lyric-index: 0;
     in property <[LyricLine]> home-lyrics;
     in property <[string]> plain-lyrics;
+    in property <float> vocal-energy: 0.0;
+    in property <float> vocal-onset: 0.0;
+    in property <float> bass-energy: 0.0;
+    in property <bool> karaoke-gap-active: false;
+    in property <string> lyrics-offset-label: "0.00 с";
+    in property <bool> lyrics-offset-nonzero: false;
 
     in property <bool> fs-is-preview: false;
     in property <TrackItem> fs-track;
@@ -235,6 +241,7 @@ export component MainWindow inherits Window {
     callback load-more-local();
     callback seek(float);
     callback seek-secs(int);
+    callback adjust-lyrics-offset(int);
     callback set-volume(float);
     callback toggle-mute();
     callback search-changed(string);
@@ -1607,39 +1614,63 @@ export component MainWindow inherits Window {
                                     }
 
                                     if !root.lyrics-loading && root.lyrics.length > 0 : VerticalLayout {
+                                        width: 100%;
                                         alignment: center;
-                                        spacing: 11px;
+                                        spacing: 10px;
                                         padding-top: 8px;
                                         padding-bottom: 8px;
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+
+                                        if !Theme.reduced-motion && root.karaoke-gap-active : HorizontalLayout {
+                                            alignment: start;
+                                            padding-left: 10px;
+                                            spacing: 5px;
+                                            height: 12px;
+
+                                            for idx in [0, 1, 2] : Rectangle {
+                                                y: (parent.height - self.height) / 2 - (idx == 1 ? root.bass-energy * 2px : root.vocal-energy * 1.5px);
+                                                width: 5px + root.bass-energy * 1.5px;
+                                                height: 5px + root.bass-energy * 1.5px;
+                                                border-radius: 4px;
+                                                background: #ffffff;
+                                                opacity: 0.30 + (idx == 1 ? root.bass-energy * 0.50 : root.vocal-energy * 0.45);
+                                            }
+                                        }
 
                                         for line in root.home-lyrics : hk-row := Rectangle {
-                                            height: 28px;
-                                            border-radius: 7px;
+                                            property <bool> is-multi-line: hk-base.preferred-height > 26px;
+                                            property <length> half-h: (self.height) / 2;
+                                            width: parent.width - 16px;
+                                            height: max(28px, hk-base.preferred-height + 8px);
+                                            border-radius: 8px;
+                                            clip: true;
                                             background: hk-ta.has-hover ? #ffffff0c : transparent;
                                             animate background { duration: Theme.dur-hover; easing: ease-out; }
 
                                             hk-base := Text {
-                                                x: 4px;
+                                                x: 8px;
                                                 y: 0px;
-                                                width: parent.width - 8px;
+                                                width: parent.width - 12px;
                                                 height: 100%;
                                                 text: line.text;
                                                 font-family: Theme.font-sans;
-                                                font-size: line.state == 0 ? 13.5px : 11.8px;
+                                                font-size: line.state == 0 ? 13.5px : (line.state == 1 ? 12px : 11.5px);
                                                 font-weight: line.state == 0 ? 700 : 500;
                                                 vertical-alignment: center;
-                                                overflow: elide;
+                                                wrap: word-wrap;
                                                 color: line.state < 0
-                                                    ? #ffffff88
-                                                    : (line.state == 0 ? #ffffff3e : (line.state == 1 ? #ffffff55 : #ffffff2c));
+                                                    ? (line.state == -1 ? #ffffff6a : #ffffff32)
+                                                    : (line.state == 0 ? (Theme.reduced-motion ? #ffffff : #ffffff3e) : (line.state == 1 ? #ffffff66 : #ffffff32));
                                                 animate color { duration: Theme.dur-lyric; easing: ease-out; }
+                                                animate font-size { duration: Theme.reduced-motion ? 0ms : 200ms; easing: ease-out; }
                                             }
 
-                                            if line.state == 0 : Rectangle {
-                                                x: 4px;
+                                            if !Theme.reduced-motion && !hk-row.is-multi-line && line.state == 0 : Rectangle {
+                                                x: 8px;
                                                 y: 0px;
                                                 height: 100%;
-                                                width: min(hk-row.width - 8px, hk-base.preferred-width) * max(0.0, min(1.0, line.fill));
+                                                width: min(hk-row.width - 12px, hk-base.preferred-width) * max(0.0, min(1.0, line.fill));
                                                 clip: true;
                                                 background: transparent;
                                                 animate width { duration: Theme.dur-sweep; easing: linear; }
@@ -1648,15 +1679,74 @@ export component MainWindow inherits Window {
                                                     x: 0px;
                                                     y: 0px;
                                                     height: 100%;
-                                                    width: min(hk-row.width - 8px, hk-base.preferred-width);
+                                                    width: min(hk-row.width - 12px, hk-base.preferred-width);
                                                     text: line.text;
                                                     font-family: Theme.font-sans;
                                                     font-size: 13.5px;
                                                     font-weight: 700;
                                                     vertical-alignment: center;
-                                                    overflow: elide;
                                                     color: #ffffff;
                                                 }
+                                            }
+
+                                            if !Theme.reduced-motion && hk-row.is-multi-line && line.state == 0 : Rectangle {
+                                                x: 8px;
+                                                y: 0px;
+                                                height: hk-row.half-h;
+                                                width: (hk-row.width - 12px) * max(0.0, min(1.0, line.fill * 2.0));
+                                                clip: true;
+                                                background: transparent;
+                                                animate width { duration: Theme.dur-sweep; easing: linear; }
+
+                                                Text {
+                                                    x: 0px;
+                                                    y: 0px;
+                                                    height: hk-row.height;
+                                                    width: hk-row.width - 12px;
+                                                    text: line.text;
+                                                    font-family: Theme.font-sans;
+                                                    font-size: 13.5px;
+                                                    font-weight: 700;
+                                                    vertical-alignment: center;
+                                                    wrap: word-wrap;
+                                                    color: #ffffff;
+                                                }
+                                            }
+
+                                            if !Theme.reduced-motion && hk-row.is-multi-line && line.state == 0 && line.fill > 0.5 : Rectangle {
+                                                x: 8px;
+                                                y: hk-row.half-h;
+                                                height: hk-row.height - hk-row.half-h;
+                                                width: (hk-row.width - 12px) * max(0.0, min(1.0, (line.fill - 0.5) * 2.0));
+                                                clip: true;
+                                                background: transparent;
+                                                animate width { duration: Theme.dur-sweep; easing: linear; }
+
+                                                Text {
+                                                    x: 0px;
+                                                    y: -hk-row.half-h;
+                                                    height: hk-row.height;
+                                                    width: hk-row.width - 12px;
+                                                    text: line.text;
+                                                    font-family: Theme.font-sans;
+                                                    font-size: 13.5px;
+                                                    font-weight: 700;
+                                                    vertical-alignment: center;
+                                                    wrap: word-wrap;
+                                                    color: #ffffff;
+                                                }
+                                            }
+
+                                            if !Theme.reduced-motion && !hk-row.is-multi-line && line.state == 0 && line.fill > 0.02 && line.fill < 0.99 : Rectangle {
+                                                property <length> max-w: min(hk-row.width - 12px, hk-base.preferred-width);
+                                                x: 8px + max(0px, self.max-w * max(0.0, min(1.0, line.fill)) - 7px);
+                                                y: 3px;
+                                                width: 14px;
+                                                height: parent.height - 6px;
+                                                border-radius: 6px;
+                                                background: @linear-gradient(90deg, #ffffff00 0%, #ffffff26 45%, #ffffff00 100%);
+                                                opacity: 0.55;
+                                                animate x { duration: Theme.dur-sweep; easing: linear; }
                                             }
 
                                             hk-ta := TouchArea {
@@ -1709,9 +1799,11 @@ export component MainWindow inherits Window {
                                         }
 
                                         VerticalLayout {
+                                            width: hk-plain-scroll.visible-width - 4px;
                                             spacing: 8px;
                                             padding: 10px;
                                             for pl in root.plain-lyrics : Text {
+                                                width: parent.width - 20px;
                                                 text: pl;
                                                 color: #ffffffc8;
                                                 font-size: 13px;
@@ -2036,6 +2128,12 @@ export component MainWindow inherits Window {
                             plain-lyrics: root.fs-plain-lyrics;
                             lyrics-loading: root.fs-lyrics-loading;
                             lyrics-status: root.fs-lyrics-status;
+                            vocal-energy: root.fs-is-preview ? 0.0 : root.vocal-energy;
+                            vocal-onset: root.fs-is-preview ? 0.0 : root.vocal-onset;
+                            bass-energy: root.fs-is-preview ? 0.0 : root.bass-energy;
+                            karaoke-gap-active: root.fs-is-preview ? false : root.karaoke-gap-active;
+                            lyrics-offset-label: root.lyrics-offset-label;
+                            lyrics-offset-nonzero: root.lyrics-offset-nonzero;
                             mode <=> root.fullscreen-mode;
 
                             close => {
@@ -2084,6 +2182,7 @@ export component MainWindow inherits Window {
                             }
                             seek(p) => { if (!root.fs-is-preview) { root.seek(p); } }
                             seek-secs(s) => { if (!root.fs-is-preview) { root.seek-secs(s); } }
+                            adjust-lyrics-offset(d) => { if (!root.fs-is-preview) { root.adjust-lyrics-offset(d); } }
                         }
 
                     }
@@ -2433,6 +2532,28 @@ export component MainWindow inherits Window {
                         icon-size: 11px;
                         clicked => { root.toast-dismiss(); }
                     }
+                }
+            }
+
+            if !root.auth-gate-open && !root.fullscreen-open && root.active-page == 0 : Rectangle {
+                x: parent.width - self.width - 14px;
+                y: parent.height - self.height - 12px;
+                width: ver-pill-txt.preferred-width + 16px;
+                height: 20px;
+                z: 5;
+                border-radius: 10px;
+                background: #ffffff10;
+                border-width: 1px;
+                border-color: #ffffff12;
+
+                ver-pill-txt := Text {
+                    text: "4.0.0";
+                    color: Theme.text-muted;
+                    font-family: Theme.font-sans;
+                    font-size: 10.5px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
                 }
             }
         }

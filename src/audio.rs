@@ -47,13 +47,21 @@ pub enum AudioCmd {
     SetMuted(bool),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioErrorKind {
+    Codec,
+    Network,
+    Device,
+    NotFound,
+}
+
 #[derive(Clone, Debug)]
 pub enum AudioEvent {
     StateChanged { track_key: String, playing: bool, buffering: bool },
     Duration { track_key: String, duration_secs: i32 },
     Waveform { track_key: String, peaks_48: Vec<f32>, gain: f32, duration_secs: i32 },
     Ended { track_key: String },
-    Error { track_key: String, message: String },
+    Error { track_key: String, kind: AudioErrorKind, message: String },
 }
 
 pub struct StreamInner {
@@ -388,6 +396,206 @@ impl SpscRing {
     }
 }
 
+pub const VOCAL_ENV_STEP_MS: u64 = 50;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VocalTelemetry {
+    pub vocal_energy: f32,
+    pub vocal_onset: f32,
+    pub bass_energy: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Biquad {
+    fn lowpass(sample_rate: f32, freq_hz: f32, q: f32) -> Self {
+        let sr = sample_rate.max(8000.0);
+        let f = freq_hz.clamp(20.0, sr * 0.45);
+        let w0 = 2.0 * std::f32::consts::PI * f / sr;
+        let cos_w = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.max(0.1));
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos_w) * 0.5) / a0,
+            b1: (1.0 - cos_w) / a0,
+            b2: ((1.0 - cos_w) * 0.5) / a0,
+            a1: (-2.0 * cos_w) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn highpass(sample_rate: f32, freq_hz: f32, q: f32) -> Self {
+        let sr = sample_rate.max(8000.0);
+        let f = freq_hz.clamp(20.0, sr * 0.45);
+        let w0 = 2.0 * std::f32::consts::PI * f / sr;
+        let cos_w = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.max(0.1));
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 + cos_w) * 0.5) / a0,
+            b1: (-(1.0 + cos_w)) / a0,
+            b2: ((1.0 + cos_w) * 0.5) / a0,
+            a1: (-2.0 * cos_w) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        if y.is_finite() { y } else { 0.0 }
+    }
+}
+
+pub struct VocalAnalyzer {
+    sample_rate: f32,
+    hp_vocal: Biquad,
+    lp_vocal: Biquad,
+    lp_bass: Biquad,
+    env_vocal: f32,
+    env_bass: f32,
+    env_onset: f32,
+    peak_vocal: f32,
+    peak_bass: f32,
+    prev_vocal_norm: f32,
+}
+
+impl VocalAnalyzer {
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = (sample_rate.max(8000)) as f32;
+        Self {
+            sample_rate: sr,
+            hp_vocal: Biquad::highpass(sr, 300.0, 0.7071),
+            lp_vocal: Biquad::lowpass(sr, 3400.0, 0.7071),
+            lp_bass: Biquad::lowpass(sr, 150.0, 0.7071),
+            env_vocal: 0.0,
+            env_bass: 0.0,
+            env_onset: 0.0,
+            peak_vocal: 0.08,
+            peak_bass: 0.12,
+            prev_vocal_norm: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.hp_vocal.reset();
+        self.lp_vocal.reset();
+        self.lp_bass.reset();
+        self.env_vocal = 0.0;
+        self.env_bass = 0.0;
+        self.env_onset = 0.0;
+        self.prev_vocal_norm = 0.0;
+    }
+
+    pub fn process_interleaved(&mut self, samples: &[f32], channels: usize) -> VocalTelemetry {
+        let ch = channels.max(1);
+        let frames = samples.len() / ch;
+        if frames == 0 {
+            return VocalTelemetry {
+                vocal_energy: self.env_vocal,
+                vocal_onset: self.env_onset,
+                bass_energy: self.env_bass,
+            };
+        }
+        let mut mid_sq = 0.0f32;
+        let mut side_sq = 0.0f32;
+        let mut bass_sq = 0.0f32;
+        for f in samples.chunks_exact(ch) {
+            let (mid, side) = if ch >= 2 {
+                let l = f[0];
+                let r = f[1];
+                (0.5 * (l + r), 0.5 * (l - r))
+            } else {
+                (f[0], 0.0)
+            };
+            let v = self.lp_vocal.process(self.hp_vocal.process(mid));
+            let b = self.lp_bass.process(mid);
+            mid_sq += v * v;
+            side_sq += side * side;
+            bass_sq += b * b;
+        }
+        let inv_n = 1.0 / (frames as f32);
+        let mid_rms = (mid_sq * inv_n).sqrt();
+        let side_rms = (side_sq * inv_n).sqrt();
+        let bass_rms = (bass_sq * inv_n).sqrt();
+        let vocal_raw = (mid_rms - 0.55 * side_rms).max(0.0);
+
+        let dt = (frames as f32) / self.sample_rate;
+        let peak_decay = (-dt / 6.0).exp();
+        self.peak_vocal = (self.peak_vocal * peak_decay).max(vocal_raw).max(0.04);
+        self.peak_bass = (self.peak_bass * peak_decay).max(bass_rms).max(0.06);
+
+        let v_norm = (vocal_raw / self.peak_vocal).clamp(0.0, 1.0);
+        let b_norm = (bass_rms / self.peak_bass).clamp(0.0, 1.0);
+
+        let atk_v = 1.0 - (-dt / 0.022).exp();
+        let rel_v = 1.0 - (-dt / 0.140).exp();
+        let k_v = if v_norm > self.env_vocal { atk_v } else { rel_v };
+        self.env_vocal += (v_norm - self.env_vocal) * k_v;
+
+        let atk_b = 1.0 - (-dt / 0.020).exp();
+        let rel_b = 1.0 - (-dt / 0.160).exp();
+        let k_b = if b_norm > self.env_bass { atk_b } else { rel_b };
+        self.env_bass += (b_norm - self.env_bass) * k_b;
+
+        let rise = (v_norm - self.prev_vocal_norm).max(0.0);
+        self.prev_vocal_norm = v_norm;
+        let onset_decay = (-dt / 0.110).exp();
+        self.env_onset = (self.env_onset * onset_decay).max((rise * 3.0).clamp(0.0, 1.0));
+
+        VocalTelemetry {
+            vocal_energy: self.env_vocal.clamp(0.0, 1.0),
+            vocal_onset: self.env_onset.clamp(0.0, 1.0),
+            bass_energy: self.env_bass.clamp(0.0, 1.0),
+        }
+    }
+
+    pub fn raw_vocal_rms(&mut self, samples: &[f32], channels: usize) -> f32 {
+        let ch = channels.max(1);
+        let frames = samples.len() / ch;
+        if frames == 0 {
+            return 0.0;
+        }
+        let mut mid_sq = 0.0f32;
+        let mut side_sq = 0.0f32;
+        for f in samples.chunks_exact(ch) {
+            let (mid, side) = if ch >= 2 {
+                let l = f[0];
+                let r = f[1];
+                (0.5 * (l + r), 0.5 * (l - r))
+            } else {
+                (f[0], 0.0)
+            };
+            let v = self.lp_vocal.process(self.hp_vocal.process(mid));
+            mid_sq += v * v;
+            side_sq += side * side;
+        }
+        let inv_n = 1.0 / (frames as f32);
+        let mid_rms = (mid_sq * inv_n).sqrt();
+        let side_rms = (side_sq * inv_n).sqrt();
+        (mid_rms - 0.55 * side_rms).max(0.0)
+    }
+}
+
 struct SharedOutput {
     ring: SpscRing,
     volume_bits: AtomicU32,
@@ -396,6 +604,9 @@ struct SharedOutput {
     device_broken: AtomicBool,
     played_frames: AtomicU64,
     callback_ticks: AtomicU64,
+    vocal_energy_bits: Arc<AtomicU32>,
+    vocal_onset_bits: Arc<AtomicU32>,
+    bass_energy_bits: Arc<AtomicU32>,
     out_rate: u32,
     out_channels: usize,
 }
@@ -407,6 +618,11 @@ impl SharedOutput {
     fn set_volume(&self, v: f32) {
         self.volume_bits.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
+    fn set_telemetry(&self, t: VocalTelemetry) {
+        self.vocal_energy_bits.store(t.vocal_energy.to_bits(), Ordering::Relaxed);
+        self.vocal_onset_bits.store(t.vocal_onset.to_bits(), Ordering::Relaxed);
+        self.bass_energy_bits.store(t.bass_energy.to_bits(), Ordering::Relaxed);
+    }
 }
 
 pub struct AudioEngine {
@@ -416,6 +632,9 @@ pub struct AudioEngine {
     playing: Arc<AtomicBool>,
     has_track: Arc<AtomicBool>,
     pending_seek: Arc<AtomicU64>,
+    vocal_energy_bits: Arc<AtomicU32>,
+    vocal_onset_bits: Arc<AtomicU32>,
+    bass_energy_bits: Arc<AtomicU32>,
     shared_output: Arc<Mutex<Option<Arc<SharedOutput>>>>,
     active_stream: Arc<Mutex<Option<Arc<StreamBuffer>>>>,
 }
@@ -430,6 +649,9 @@ impl AudioEngine {
         let playing = Arc::new(AtomicBool::new(false));
         let has_track = Arc::new(AtomicBool::new(false));
         let pending_seek = Arc::new(AtomicU64::new(NO_PENDING_SEEK));
+        let vocal_energy_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let vocal_onset_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let bass_energy_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let shared_output: Arc<Mutex<Option<Arc<SharedOutput>>>> = Arc::new(Mutex::new(None));
         let active_stream: Arc<Mutex<Option<Arc<StreamBuffer>>>> = Arc::new(Mutex::new(None));
 
@@ -437,13 +659,18 @@ impl AudioEngine {
         let play_bg = Arc::clone(&playing);
         let has_bg = Arc::clone(&has_track);
         let seek_bg = Arc::clone(&pending_seek);
+        let ve_bg = Arc::clone(&vocal_energy_bits);
+        let vo_bg = Arc::clone(&vocal_onset_bits);
+        let be_bg = Arc::clone(&bass_energy_bits);
         let so_bg = Arc::clone(&shared_output);
         let as_bg = Arc::clone(&active_stream);
 
         thread::Builder::new()
             .name("FckYandex-audio".into())
             .spawn(move || {
-                run_audio_thread(cmd_rx, event_tx, pos_bg, play_bg, has_bg, seek_bg, so_bg, as_bg)
+                run_audio_thread(
+                    cmd_rx, event_tx, pos_bg, play_bg, has_bg, seek_bg, ve_bg, vo_bg, be_bg, so_bg, as_bg,
+                )
             })
             .expect("audio thread spawn failed");
 
@@ -454,8 +681,19 @@ impl AudioEngine {
             playing,
             has_track,
             pending_seek,
+            vocal_energy_bits,
+            vocal_onset_bits,
+            bass_energy_bits,
             shared_output,
             active_stream,
+        }
+    }
+
+    pub fn vocal_telemetry(&self) -> VocalTelemetry {
+        VocalTelemetry {
+            vocal_energy: f32::from_bits(self.vocal_energy_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+            vocal_onset: f32::from_bits(self.vocal_onset_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+            bass_energy: f32::from_bits(self.bass_energy_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
         }
     }
 
@@ -541,23 +779,34 @@ fn open_wasapi_stream(shared: &Arc<SharedOutput>) -> Result<(cpal::Stream, Strea
     };
 
     let stream = match sample_format {
-        SampleFormat::F32 => device.build_output_stream(
-            &config,
-            move |data: &mut [f32], _| {
-                fill_output_f32(data, &sh_f, channels);
-            },
-            err_fn,
-            None,
-        ),
+        SampleFormat::F32 => {
+            let mut vocal = VocalAnalyzer::new(config.sample_rate.0);
+            let mut raw_scratch = vec![0.0f32; 4096];
+            device.build_output_stream(
+                &config,
+                move |data: &mut [f32], _| {
+                    let cap = raw_scratch.len();
+                    for chunk in data.chunks_mut(cap) {
+                        let raw_slice = &mut raw_scratch[..chunk.len()];
+                        fill_output_f32(chunk, raw_slice, &sh_f, channels, &mut vocal);
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
         SampleFormat::I16 => {
+            let mut vocal = VocalAnalyzer::new(config.sample_rate.0);
             let mut scratch = vec![0.0f32; 4096];
+            let mut raw_scratch = vec![0.0f32; 4096];
             device.build_output_stream(
                 &config,
                 move |data: &mut [i16], _| {
                     let cap = scratch.len();
                     for chunk in data.chunks_mut(cap) {
                         let slice = &mut scratch[..chunk.len()];
-                        fill_output_f32(slice, &sh_f, channels);
+                        let raw_slice = &mut raw_scratch[..chunk.len()];
+                        fill_output_f32(slice, raw_slice, &sh_f, channels, &mut vocal);
                         for (d, s) in chunk.iter_mut().zip(slice.iter()) {
                             *d = (*s * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
                         }
@@ -568,14 +817,17 @@ fn open_wasapi_stream(shared: &Arc<SharedOutput>) -> Result<(cpal::Stream, Strea
             )
         }
         SampleFormat::U16 => {
+            let mut vocal = VocalAnalyzer::new(config.sample_rate.0);
             let mut scratch = vec![0.0f32; 4096];
+            let mut raw_scratch = vec![0.0f32; 4096];
             device.build_output_stream(
                 &config,
                 move |data: &mut [u16], _| {
                     let cap = scratch.len();
                     for chunk in data.chunks_mut(cap) {
                         let slice = &mut scratch[..chunk.len()];
-                        fill_output_f32(slice, &sh_f, channels);
+                        let raw_slice = &mut raw_scratch[..chunk.len()];
+                        fill_output_f32(slice, raw_slice, &sh_f, channels, &mut vocal);
                         for (d, s) in chunk.iter_mut().zip(slice.iter()) {
                             *d = ((*s * 0.5 + 0.5) * u16::MAX as f32).clamp(0.0, u16::MAX as f32) as u16;
                         }
@@ -595,34 +847,55 @@ fn open_wasapi_stream(shared: &Arc<SharedOutput>) -> Result<(cpal::Stream, Strea
     Ok((stream, config))
 }
 
-fn fill_output_f32(data: &mut [f32], shared: &SharedOutput, channels: usize) {
+fn fill_output_f32(
+    data: &mut [f32],
+    raw_out: &mut [f32],
+    shared: &SharedOutput,
+    channels: usize,
+    vocal: &mut VocalAnalyzer,
+) {
     shared.callback_ticks.fetch_add(1, Ordering::Relaxed);
     shared.ring.check_flush();
     if shared.paused.load(Ordering::Relaxed) {
         data.fill(0.0);
+        vocal.reset();
+        shared.set_telemetry(VocalTelemetry::default());
         return;
     }
     let muted = shared.muted.load(Ordering::Relaxed);
     let gain = if muted { 0.0 } else { shared.volume() };
     let ch = channels.max(1);
     let mut frames_popped = 0usize;
+    let mut idx = 0usize;
     for chunk in data.chunks_mut(ch) {
         if shared.ring.available() >= ch {
             for sample in chunk.iter_mut() {
-                let v = shared.ring.pop_sample().unwrap_or(0.0) * gain;
-                *sample = v.clamp(-1.0, 1.0);
+                let raw = shared.ring.pop_sample().unwrap_or(0.0);
+                if idx < raw_out.len() {
+                    raw_out[idx] = raw;
+                }
+                idx += 1;
+                *sample = (raw * gain).clamp(-1.0, 1.0);
             }
             frames_popped += 1;
         } else {
             for sample in chunk.iter_mut() {
+                if idx < raw_out.len() {
+                    raw_out[idx] = 0.0;
+                }
+                idx += 1;
                 *sample = 0.0;
             }
         }
     }
     if frames_popped > 0 {
+        let tel = vocal.process_interleaved(&raw_out[..idx], ch);
+        shared.set_telemetry(tel);
         shared
             .played_frames
             .fetch_add(frames_popped as u64, Ordering::Relaxed);
+    } else {
+        shared.set_telemetry(VocalTelemetry::default());
     }
 }
 
@@ -640,54 +913,68 @@ fn mix_packet_to_planar(
         let base = f * in_ch;
         let get = |c: usize| samples.get(base + c).copied().unwrap_or(0.0);
         if out_ch == 1 {
-            let v = if in_ch == 1 {
-                get(0)
-            } else if in_ch == 2 {
-                0.5 * (get(0) + get(1))
-            } else if in_ch >= 6 {
-                let l = get(0);
-                let r = get(1);
-                let c = get(2);
-                let ls = get(4);
-                let rs = get(5);
-                (0.5 * (l + r) + 0.7071 * c + 0.5 * (ls + rs)) * 0.6
-            } else {
-                let mut sum = 0.0f32;
-                for ch in 0..in_ch {
-                    sum += get(ch);
+            let v = match in_ch {
+                1 => get(0),
+                2 => 0.5 * (get(0) + get(1)),
+                3 => (get(0) + get(1) + 0.7071 * get(2)) * 0.5,
+                4 => 0.25 * (get(0) + get(1) + get(2) + get(3)),
+                6 | 7 => (0.5 * (get(0) + get(1)) + 0.7071 * get(2) + 0.5 * (get(4) + get(5))) * 0.55,
+                n if n >= 8 => {
+                    (0.5 * (get(0) + get(1))
+                        + 0.7071 * get(2)
+                        + 0.35 * (get(4) + get(5))
+                        + 0.35 * (get(6) + get(7)))
+                        * 0.5
                 }
-                sum / (in_ch as f32)
+                _ => {
+                    let mut sum = 0.0f32;
+                    for ch in 0..in_ch {
+                        sum += get(ch);
+                    }
+                    sum / (in_ch as f32)
+                }
             };
             planar[0].push(v.clamp(-1.0, 1.0));
         } else if out_ch == 2 {
-            let (l, r) = if in_ch == 1 {
-                let m = get(0);
-                (m, m)
-            } else if in_ch == 2 {
-                (get(0), get(1))
-            } else if in_ch >= 6 {
-                let fl = get(0);
-                let fr = get(1);
-                let fc = get(2);
-                let rl = get(4);
-                let rr = get(5);
-                (
-                    ((fl + 0.7071 * fc + 0.7071 * rl) * 0.7071).clamp(-1.0, 1.0),
-                    ((fr + 0.7071 * fc + 0.7071 * rr) * 0.7071).clamp(-1.0, 1.0),
-                )
-            } else {
-                let mut l_acc = get(0);
-                let mut r_acc = get(1);
-                let extra = in_ch - 2;
-                for ch in 2..in_ch {
-                    let s = get(ch) / (extra as f32).max(1.0);
-                    l_acc += s * 0.5;
-                    r_acc += s * 0.5;
+            let (l, r) = match in_ch {
+                1 => {
+                    let m = get(0);
+                    (m, m)
                 }
-                (l_acc.clamp(-1.0, 1.0), r_acc.clamp(-1.0, 1.0))
+                2 => (get(0), get(1)),
+                3 => {
+                    let fc = 0.7071 * get(2);
+                    ((get(0) + fc) * 0.7071, (get(1) + fc) * 0.7071)
+                }
+                4 => ((get(0) + 0.7071 * get(2)) * 0.7071, (get(1) + 0.7071 * get(3)) * 0.7071),
+                6 | 7 => {
+                    let fc = 0.7071 * get(2);
+                    (
+                        (get(0) + fc + 0.7071 * get(4)) * 0.7071,
+                        (get(1) + fc + 0.7071 * get(5)) * 0.7071,
+                    )
+                }
+                n if n >= 8 => {
+                    let fc = 0.7071 * get(2);
+                    (
+                        (get(0) + fc + 0.5 * get(4) + 0.5 * get(6)) * 0.65,
+                        (get(1) + fc + 0.5 * get(5) + 0.5 * get(7)) * 0.65,
+                    )
+                }
+                _ => {
+                    let mut l_acc = get(0);
+                    let mut r_acc = get(1);
+                    let extra = in_ch - 2;
+                    for ch in 2..in_ch {
+                        let s = get(ch) / (extra as f32).max(1.0);
+                        l_acc += s * 0.5;
+                        r_acc += s * 0.5;
+                    }
+                    (l_acc, r_acc)
+                }
             };
-            planar[0].push(l);
-            planar[1].push(r);
+            planar[0].push(l.clamp(-1.0, 1.0));
+            planar[1].push(r.clamp(-1.0, 1.0));
         } else {
             for ch in 0..out_ch {
                 let v = if in_ch == 1 {
@@ -703,6 +990,7 @@ fn mix_packet_to_planar(
 
 struct AudioResampler {
     in_rate: u32,
+    out_rate: u32,
     out_ch: usize,
     chunk_size: usize,
     in_buf: Vec<Vec<f32>>,
@@ -735,6 +1023,7 @@ impl AudioResampler {
         };
         Self {
             in_rate,
+            out_rate: out_rate.max(1),
             out_ch,
             chunk_size,
             in_buf: (0..out_ch).map(|_| Vec::with_capacity(chunk_size * 2)).collect(),
@@ -752,6 +1041,30 @@ impl AudioResampler {
         }
     }
 
+    fn push_linear_fallback(&mut self, out_interleaved: &mut Vec<f32>) {
+        let in_frames = self.in_buf[0].len();
+        if in_frames == 0 {
+            return;
+        }
+        let ratio = (self.in_rate as f64) / (self.out_rate as f64);
+        let out_frames = ((in_frames as f64) / ratio).round().max(1.0) as usize;
+        out_interleaved.reserve(out_frames * self.out_ch);
+        for of in 0..out_frames {
+            let pos = (of as f64) * ratio;
+            let i0 = (pos.floor() as usize).min(in_frames - 1);
+            let i1 = (i0 + 1).min(in_frames - 1);
+            let frac = (pos - (i0 as f64)) as f32;
+            for ch in 0..self.out_ch {
+                let s0 = self.in_buf[ch][i0];
+                let s1 = self.in_buf[ch][i1];
+                out_interleaved.push(s0 + (s1 - s0) * frac);
+            }
+        }
+        for ch in &mut self.in_buf {
+            ch.clear();
+        }
+    }
+
     fn process_packet(
         &mut self,
         samples: &[f32],
@@ -765,6 +1078,10 @@ impl AudioResampler {
                 ch.clear();
             }
             mix_packet_to_planar(samples, frames, in_ch, self.out_ch, &mut self.in_buf);
+            if self.in_rate != self.out_rate && self.in_rate > 0 {
+                self.push_linear_fallback(out_interleaved);
+                return;
+            }
             let n = self.in_buf[0].len();
             out_interleaved.reserve(n * self.out_ch);
             for f in 0..n {
@@ -778,23 +1095,68 @@ impl AudioResampler {
             return;
         }
         mix_packet_to_planar(samples, frames, in_ch, self.out_ch, &mut self.in_buf);
-        let Some(ref mut resampler) = self.inner else {
+        let mut fallback = false;
+        if let Some(ref mut resampler) = self.inner {
+            while self.in_buf[0].len() >= self.chunk_size {
+                for ch in 0..self.out_ch {
+                    self.chunk_buf[ch].copy_from_slice(&self.in_buf[ch][..self.chunk_size]);
+                    self.in_buf[ch].drain(..self.chunk_size);
+                }
+                match resampler.process(&self.chunk_buf, None) {
+                    Ok(out_planar) => {
+                        let out_frames = out_planar.first().map(|v| v.len()).unwrap_or(0);
+                        out_interleaved.reserve(out_frames * self.out_ch);
+                        for f in 0..out_frames {
+                            for ch in 0..self.out_ch {
+                                out_interleaved.push(out_planar[ch][f]);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        fallback = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if fallback {
+            self.push_linear_fallback(out_interleaved);
+        }
+    }
+
+    fn finish(&mut self, out_interleaved: &mut Vec<f32>) {
+        out_interleaved.clear();
+        let rem = self.in_buf.first().map(|v| v.len()).unwrap_or(0);
+        if rem == 0 {
             return;
-        };
-        while self.in_buf[0].len() >= self.chunk_size {
+        }
+        let ratio = (self.out_rate as f64) / (self.in_rate.max(1) as f64);
+        let expected = ((rem as f64) * ratio).round().max(1.0) as usize;
+        let mut used_sinc = false;
+        if let Some(ref mut resampler) = self.inner {
             for ch in 0..self.out_ch {
-                self.chunk_buf[ch].copy_from_slice(&self.in_buf[ch][..self.chunk_size]);
-                self.in_buf[ch].drain(..self.chunk_size);
+                self.chunk_buf[ch].fill(0.0);
+                let n = self.in_buf[ch].len().min(self.chunk_size);
+                self.chunk_buf[ch][..n].copy_from_slice(&self.in_buf[ch][..n]);
+                self.in_buf[ch].clear();
             }
             if let Ok(out_planar) = resampler.process(&self.chunk_buf, None) {
-                let out_frames = out_planar.first().map(|v| v.len()).unwrap_or(0);
-                out_interleaved.reserve(out_frames * self.out_ch);
-                for f in 0..out_frames {
+                let avail = out_planar.first().map(|v| v.len()).unwrap_or(0);
+                let take = avail.min(expected);
+                out_interleaved.reserve(take * self.out_ch);
+                for f in 0..take {
                     for ch in 0..self.out_ch {
                         out_interleaved.push(out_planar[ch][f]);
                     }
                 }
+                used_sinc = true;
             }
+        }
+        if !used_sinc {
+            self.push_linear_fallback(out_interleaved);
+        }
+        for ch in &mut self.in_buf {
+            ch.clear();
         }
     }
 }
@@ -877,6 +1239,9 @@ fn perform_format_seek(
 fn reopen_wasapi_output(
     current_vol: f32,
     current_muted: bool,
+    vocal_energy_bits: &Arc<AtomicU32>,
+    vocal_onset_bits: &Arc<AtomicU32>,
+    bass_energy_bits: &Arc<AtomicU32>,
 ) -> Result<(cpal::Stream, Arc<SharedOutput>), String> {
     let host = cpal::default_host();
     let device = host
@@ -896,6 +1261,9 @@ fn reopen_wasapi_output(
         device_broken: AtomicBool::new(false),
         played_frames: AtomicU64::new(0),
         callback_ticks: AtomicU64::new(0),
+        vocal_energy_bits: Arc::clone(vocal_energy_bits),
+        vocal_onset_bits: Arc::clone(vocal_onset_bits),
+        bass_energy_bits: Arc::clone(bass_energy_bits),
         out_rate: cfg.sample_rate.0,
         out_channels: out_ch,
     });
@@ -926,6 +1294,9 @@ fn run_audio_thread(
     playing_flag: Arc<AtomicBool>,
     has_track_flag: Arc<AtomicBool>,
     pending_seek_atomic: Arc<AtomicU64>,
+    vocal_energy_bits: Arc<AtomicU32>,
+    vocal_onset_bits: Arc<AtomicU32>,
+    bass_energy_bits: Arc<AtomicU32>,
     shared_output_slot: Arc<Mutex<Option<Arc<SharedOutput>>>>,
     active_stream_slot: Arc<Mutex<Option<Arc<StreamBuffer>>>>,
 ) {
@@ -1002,7 +1373,13 @@ fn run_audio_thread(
                 };
                 if need_reopen {
                     output_holder = None;
-                    match reopen_wasapi_output(current_vol, current_muted) {
+                    match reopen_wasapi_output(
+                        current_vol,
+                        current_muted,
+                        &vocal_energy_bits,
+                        &vocal_onset_bits,
+                        &bass_energy_bits,
+                    ) {
                         Ok(new_out) => {
                             *shared_output_slot.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(Arc::clone(&new_out.1));
@@ -1014,7 +1391,11 @@ fn run_audio_thread(
                                 AudioSourceInput::LocalFile { track_key, .. } => track_key.clone(),
                                 AudioSourceInput::Streaming { track_key, .. } => track_key.clone(),
                             };
-                            let _ = event_tx.send(AudioEvent::Error { track_key: key, message: e });
+                            let _ = event_tx.send(AudioEvent::Error {
+                                track_key: key,
+                                kind: AudioErrorKind::Device,
+                                message: e,
+                            });
                             continue;
                         }
                     }
@@ -1034,6 +1415,7 @@ fn run_audio_thread(
                             sh.paused.store(true, Ordering::Relaxed);
                             let _ = event_tx.send(AudioEvent::Error {
                                 track_key,
+                                kind: AudioErrorKind::NotFound,
                                 message: "Локальный файл не найден".to_string(),
                             });
                             continue;
@@ -1085,7 +1467,11 @@ fn run_audio_thread(
                             active_stream_buf = None;
                             sh.paused.store(true, Ordering::Relaxed);
                             playing_flag.store(false, Ordering::Relaxed);
-                            let _ = event_tx.send(AudioEvent::Error { track_key, message: err });
+                            let _ = event_tx.send(AudioEvent::Error {
+                                track_key,
+                                kind: AudioErrorKind::Network,
+                                message: err,
+                            });
                             continue;
                         }
                         if stream.len() < 4096 && !stream.is_done() {
@@ -1095,6 +1481,7 @@ fn run_audio_thread(
                             playing_flag.store(false, Ordering::Relaxed);
                             let _ = event_tx.send(AudioEvent::Error {
                                 track_key,
+                                kind: AudioErrorKind::Network,
                                 message: "Таймаут подключения к аудиопотоку".to_string(),
                             });
                             continue;
@@ -1106,6 +1493,7 @@ fn run_audio_thread(
                             playing_flag.store(false, Ordering::Relaxed);
                             let _ = event_tx.send(AudioEvent::Error {
                                 track_key,
+                                kind: AudioErrorKind::Network,
                                 message: "Таймаут подключения к аудиопотоку".to_string(),
                             });
                             continue;
@@ -1228,6 +1616,7 @@ fn run_audio_thread(
                         playing_flag.store(false, Ordering::Relaxed);
                         let _ = event_tx.send(AudioEvent::Error {
                             track_key,
+                            kind: AudioErrorKind::Codec,
                             message: format!("Не удалось разобрать аудиоформат: {}", last_probe_err),
                         });
                         continue;
@@ -1245,6 +1634,7 @@ fn run_audio_thread(
                         playing_flag.store(false, Ordering::Relaxed);
                         let _ = event_tx.send(AudioEvent::Error {
                             track_key,
+                            kind: AudioErrorKind::Codec,
                             message: "Аудиодорожка не найдена".into(),
                         });
                         continue;
@@ -1252,7 +1642,6 @@ fn run_audio_thread(
                 };
                 let track_id = track.id;
                 let src_rate = track.codec_params.sample_rate.unwrap_or(44100);
-                let src_channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(2).max(1);
                 let duration_secs = match (track.codec_params.n_frames, track.codec_params.time_base) {
                     (Some(frames), Some(tb)) => {
                         let t = tb.calc_time(frames);
@@ -1279,6 +1668,7 @@ fn run_audio_thread(
                         playing_flag.store(false, Ordering::Relaxed);
                         let _ = event_tx.send(AudioEvent::Error {
                             track_key,
+                            kind: AudioErrorKind::Codec,
                             message: format!("Ошибка декодера: {}", e),
                         });
                         continue;
@@ -1297,6 +1687,7 @@ fn run_audio_thread(
                 let mut max_ring = (sh.out_rate as usize) * sh.out_channels * 2;
                 let mut resampler = AudioResampler::new(src_rate, sh.out_rate, sh.out_channels);
                 let mut resampled_buf: Vec<f32> = Vec::with_capacity(4096);
+                let mut decode_sample_buf: Option<(usize, symphonia::core::audio::SignalSpec, SampleBuffer<f32>)> = None;
                 let mut base_seek_ms = 0u64;
                 let mut peak_buckets = Vec::<f32>::with_capacity(256);
                 let mut ended_naturally = false;
@@ -1444,7 +1835,28 @@ fn run_audio_thread(
                     }
 
                     if sh.paused.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(20));
+                        if let Ok(c) = cmd_rx.recv_timeout(Duration::from_millis(250)) {
+                            match c {
+                                AudioCmd::SetVolume(v) => { current_vol = v; sh.set_volume(v); }
+                                AudioCmd::SetMuted(m) => { current_muted = m; sh.muted.store(m, Ordering::Relaxed); }
+                                AudioCmd::Pause => {
+                                    playing_flag.store(false, Ordering::Relaxed);
+                                    sh.paused.store(true, Ordering::Relaxed);
+                                }
+                                AudioCmd::Resume => {
+                                    playing_flag.store(true, Ordering::Relaxed);
+                                    sh.paused.store(false, Ordering::Relaxed);
+                                    let _ = event_tx.send(AudioEvent::StateChanged {
+                                        track_key: track_key.clone(),
+                                        playing: true,
+                                        buffering: false,
+                                    });
+                                }
+                                AudioCmd::Stop | AudioCmd::Play(_) | AudioCmd::SeekMs(_) => {
+                                    pending_cmd = Some(c);
+                                }
+                            }
+                        }
                         continue;
                     }
 
@@ -1464,7 +1876,13 @@ fn run_audio_thread(
                                 sh.device_broken.store(true, Ordering::Relaxed);
                                 sh.paused.store(true, Ordering::Relaxed);
                                 output_holder = None;
-                                match reopen_wasapi_output(current_vol, current_muted) {
+                                match reopen_wasapi_output(
+                        current_vol,
+                        current_muted,
+                        &vocal_energy_bits,
+                        &vocal_onset_bits,
+                        &bass_energy_bits,
+                    ) {
                                     Ok(new_out) => {
                                         let new_sh = Arc::clone(&new_out.1);
                                         *shared_output_slot.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1485,6 +1903,7 @@ fn run_audio_thread(
                                         playing_flag.store(false, Ordering::Relaxed);
                                         let _ = event_tx.send(AudioEvent::Error {
                                             track_key: track_key.clone(),
+                                            kind: AudioErrorKind::Device,
                                             message: e,
                                         });
                                         break 'decode;
@@ -1539,7 +1958,22 @@ fn run_audio_thread(
                             playing_flag.store(false, Ordering::Relaxed);
                             let _ = event_tx.send(AudioEvent::Error {
                                 track_key: track_key.clone(),
+                                kind: AudioErrorKind::Network,
                                 message: "Таймаут загрузки аудиопотока".into(),
+                            });
+                            break 'decode;
+                        }
+                        Err(SymphoniaError::IoError(e)) => {
+                            if let Some(sb) = active_stream_buf.take() {
+                                sb.cancel();
+                            }
+                            sh.ring.clear();
+                            sh.paused.store(true, Ordering::Relaxed);
+                            playing_flag.store(false, Ordering::Relaxed);
+                            let _ = event_tx.send(AudioEvent::Error {
+                                track_key: track_key.clone(),
+                                kind: AudioErrorKind::Network,
+                                message: format!("Ошибка чтения потока: {}", e),
                             });
                             break 'decode;
                         }
@@ -1567,7 +2001,15 @@ fn run_audio_thread(
                                 continue;
                             }
                             consecutive_zero_frames = 0;
-                            let mut sb = SampleBuffer::<f32>::new(frame_count as u64, spec);
+                            let need_new_sb = match decode_sample_buf.as_ref() {
+                                Some((cap, sp, _)) => *cap < frame_count || *sp != spec,
+                                None => true,
+                            };
+                            if need_new_sb {
+                                let alloc_cap = frame_count.max(1152);
+                                decode_sample_buf = Some((alloc_cap, spec, SampleBuffer::<f32>::new(alloc_cap as u64, spec)));
+                            }
+                            let (_, _, sb) = decode_sample_buf.as_mut().unwrap();
                             sb.copy_interleaved_ref(decoded);
                             let samples = sb.samples();
 
@@ -1583,7 +2025,6 @@ fn run_audio_thread(
 
                             let pkt_channels = spec.channels.count().max(1);
                             let pkt_rate = if spec.rate > 0 { spec.rate } else { src_rate };
-                            let _ = src_channels;
                             if pkt_rate != resampler.in_rate || sh.out_channels != resampler.out_ch {
                                 resampler = AudioResampler::new(pkt_rate, sh.out_rate, sh.out_channels);
                             }
@@ -1650,6 +2091,7 @@ fn run_audio_thread(
                                 playing_flag.store(false, Ordering::Relaxed);
                                 let _ = event_tx.send(AudioEvent::Error {
                                     track_key: track_key.clone(),
+                                    kind: AudioErrorKind::Codec,
                                     message: "Ошибка декодирования: сброс декодера".into(),
                                 });
                                 break 'decode;
@@ -1668,6 +2110,7 @@ fn run_audio_thread(
                                 playing_flag.store(false, Ordering::Relaxed);
                                 let _ = event_tx.send(AudioEvent::Error {
                                     track_key: track_key.clone(),
+                                    kind: AudioErrorKind::Codec,
                                     message: "Повреждённый аудиопоток — декодирование остановлено".into(),
                                 });
                                 break 'decode;
@@ -1683,6 +2126,7 @@ fn run_audio_thread(
                             playing_flag.store(false, Ordering::Relaxed);
                             let _ = event_tx.send(AudioEvent::Error {
                                 track_key: track_key.clone(),
+                                kind: AudioErrorKind::Codec,
                                 message: format!("Ошибка декодирования: {}", e),
                             });
                             break 'decode;
@@ -1691,6 +2135,10 @@ fn run_audio_thread(
                 }
 
                 if ended_naturally {
+                    resampler.finish(&mut resampled_buf);
+                    if !resampled_buf.is_empty() {
+                        let _ = sh.ring.push_slice(&resampled_buf);
+                    }
                     if !peak_buckets.is_empty() {
                         let _ = event_tx.send(AudioEvent::Waveform {
                             track_key: track_key.clone(),
@@ -1770,7 +2218,22 @@ impl AsRef<[u8]> for ArcBytes {
     }
 }
 
+#[cfg(test)]
 pub fn compute_bytes_rms_waveform(bytes: Arc<Vec<u8>>, ext: &str) -> Option<(Vec<f32>, i32)> {
+    let (peaks, _, dur) = compute_bytes_waveform_and_vocal(bytes, ext, None)?;
+    Some((peaks, dur))
+}
+
+pub fn compute_bytes_waveform_and_vocal(
+    bytes: Arc<Vec<u8>>,
+    ext: &str,
+    cancel_gen: Option<(&Arc<AtomicU64>, u64)>,
+) -> Option<(Vec<f32>, Vec<f32>, i32)> {
+    if let Some((g, expected)) = cancel_gen {
+        if g.load(Ordering::Relaxed) != expected {
+            return None;
+        }
+    }
     let cursor = io::Cursor::new(ArcBytes(bytes));
     let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
     let mut hint = Hint::new();
@@ -1779,9 +2242,7 @@ pub fn compute_bytes_rms_waveform(bytes: Arc<Vec<u8>>, ext: &str) -> Option<(Vec
     }
     let probed = symphonia::default::get_probe()
         .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
-        .or_else(|_| {
-            Err(SymphoniaError::Unsupported("probe failed"))
-        })
+        .or_else(|_| Err(SymphoniaError::Unsupported("probe failed")))
         .ok()?;
     let mut format = probed.format;
     let track = format
@@ -1790,6 +2251,7 @@ pub fn compute_bytes_rms_waveform(bytes: Arc<Vec<u8>>, ext: &str) -> Option<(Vec
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)?
         .clone();
     let track_id = track.id;
+    let init_rate = track.codec_params.sample_rate.unwrap_or(44100);
     let duration_secs = match (track.codec_params.n_frames, track.codec_params.time_base) {
         (Some(frames), Some(tb)) => tb.calc_time(frames).seconds as i32,
         _ => 0,
@@ -1797,10 +2259,24 @@ pub fn compute_bytes_rms_waveform(bytes: Arc<Vec<u8>>, ext: &str) -> Option<(Vec
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .ok()?;
+    let mut vocal = VocalAnalyzer::new(init_rate);
+    let mut vocal_rate = init_rate;
+    let mut scan_sample_buf: Option<(usize, symphonia::core::audio::SignalSpec, SampleBuffer<f32>)> = None;
     let mut rms_list = Vec::<f32>::with_capacity(512);
+    let mut vocal_buckets = Vec::<f32>::with_capacity(3600);
+    let mut bucket_sum = 0.0f32;
+    let mut bucket_w = 0.0f32;
+    let mut bucket_ms = 0.0f64;
     let mut pkt_idx = 0usize;
     let mut bad_errs = 0u32;
     loop {
+        if pkt_idx % 32 == 0 {
+            if let Some((g, expected)) = cancel_gen {
+                if g.load(Ordering::Relaxed) != expected {
+                    return None;
+                }
+            }
+        }
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(_) => break,
@@ -1809,9 +2285,6 @@ pub fn compute_bytes_rms_waveform(bytes: Arc<Vec<u8>>, ext: &str) -> Option<(Vec
             continue;
         }
         pkt_idx += 1;
-        if pkt_idx % 4 != 1 {
-            continue;
-        }
         match decoder.decode(&packet) {
             Ok(decoded) => {
                 bad_errs = 0;
@@ -1820,25 +2293,51 @@ pub fn compute_bytes_rms_waveform(bytes: Arc<Vec<u8>>, ext: &str) -> Option<(Vec
                 if frames == 0 {
                     continue;
                 }
-                let mut sb = SampleBuffer::<f32>::new(frames as u64, spec);
+                let rate = if spec.rate > 0 { spec.rate } else { init_rate };
+                if rate != vocal_rate {
+                    vocal_rate = rate;
+                    vocal = VocalAnalyzer::new(rate);
+                }
+                let need_new_sb = match scan_sample_buf.as_ref() {
+                    Some((cap, sp, _)) => *cap < frames || *sp != spec,
+                    None => true,
+                };
+                if need_new_sb {
+                    let alloc_cap = frames.max(1152);
+                    scan_sample_buf = Some((alloc_cap, spec, SampleBuffer::<f32>::new(alloc_cap as u64, spec)));
+                }
+                let (_, _, sb) = scan_sample_buf.as_mut().unwrap();
                 sb.copy_interleaved_ref(decoded);
                 let samples = sb.samples();
-                let mut sum_sq = 0.0f64;
-                let mut cnt = 0usize;
                 let ch = spec.channels.count().max(1);
-                for frame in samples.chunks_exact(ch) {
-                    let mut mono = 0.0f64;
-                    for &s in frame {
-                        mono += s as f64;
+                if pkt_idx % 4 == 1 && rms_list.len() < 2400 {
+                    let mut sum_sq = 0.0f64;
+                    let mut cnt = 0usize;
+                    for frame in samples.chunks_exact(ch) {
+                        let mut mono = 0.0f64;
+                        for &s in frame {
+                            mono += s as f64;
+                        }
+                        mono /= ch as f64;
+                        sum_sq += mono * mono;
+                        cnt += 1;
                     }
-                    mono /= ch as f64;
-                    sum_sq += mono * mono;
-                    cnt += 1;
+                    let rms = (sum_sq / (cnt.max(1) as f64)).sqrt() as f32;
+                    rms_list.push(rms.min(1.0));
                 }
-                let rms = (sum_sq / (cnt.max(1) as f64)).sqrt() as f32;
-                rms_list.push(rms.min(1.0));
-                if rms_list.len() >= 2400 {
-                    break;
+                let v_rms = vocal.raw_vocal_rms(samples, ch);
+                let pkt_ms = (frames as f64 * 1000.0) / (rate.max(1) as f64);
+                bucket_sum += v_rms * (pkt_ms as f32);
+                bucket_w += pkt_ms as f32;
+                bucket_ms += pkt_ms;
+                while bucket_ms >= VOCAL_ENV_STEP_MS as f64 && vocal_buckets.len() < 12_000 {
+                    let val = if bucket_w > 0.0 { bucket_sum / bucket_w } else { 0.0 };
+                    vocal_buckets.push(val);
+                    bucket_ms -= VOCAL_ENV_STEP_MS as f64;
+                    if bucket_ms < VOCAL_ENV_STEP_MS as f64 * 0.5 {
+                        bucket_sum = 0.0;
+                        bucket_w = 0.0;
+                    }
                 }
             }
             Err(SymphoniaError::DecodeError(_)) => {
@@ -1850,10 +2349,35 @@ pub fn compute_bytes_rms_waveform(bytes: Arc<Vec<u8>>, ext: &str) -> Option<(Vec
             Err(_) => break,
         }
     }
+    if bucket_w > 0.0 && vocal_buckets.len() < 12_000 {
+        vocal_buckets.push(bucket_sum / bucket_w);
+    }
+    if !vocal_buckets.is_empty() {
+        let mut sorted = vocal_buckets.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p95 = sorted[((sorted.len() * 95) / 100).min(sorted.len() - 1)].max(0.02);
+        for v in &mut vocal_buckets {
+            *v = (*v / p95).clamp(0.0, 1.0);
+        }
+    }
     if rms_list.len() < 8 {
         return None;
     }
-    Some((resample_waveform(&rms_list, 48), duration_secs))
+    Some((resample_waveform(&rms_list, 48), vocal_buckets, duration_secs))
+}
+
+pub fn compute_file_waveform_and_vocal(
+    path: &std::path::Path,
+    ext: &str,
+    cancel_gen: Option<(&Arc<AtomicU64>, u64)>,
+) -> Option<(Vec<f32>, Vec<f32>, i32)> {
+    if let Some((g, expected)) = cancel_gen {
+        if g.load(Ordering::Relaxed) != expected {
+            return None;
+        }
+    }
+    let bytes = std::fs::read(path).ok()?;
+    compute_bytes_waveform_and_vocal(Arc::new(bytes), ext, cancel_gen)
 }
 
 #[cfg(test)]
@@ -2031,5 +2555,96 @@ mod tests {
         }
         let (peaks, _) = compute_bytes_rms_waveform(Arc::new(wav), "wav").expect("waveform");
         assert!(peaks.iter().any(|&p| p > 0.05));
+    }
+
+    #[test]
+    fn vocal_analyzer_isolates_center_vocal_band_from_bass_high_and_side() {
+        let sr = 48000u32;
+        let frames = 4800usize;
+        let make_stereo = |freq: f32, invert_r: bool| {
+            let mut out = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = ((i as f32) * 2.0 * std::f32::consts::PI * freq / (sr as f32)).sin() * 0.6;
+                out.push(s);
+                out.push(if invert_r { -s } else { s });
+            }
+            out
+        };
+
+        let mut av = VocalAnalyzer::new(sr);
+        let vocal_rms = av.raw_vocal_rms(&make_stereo(1000.0, false), 2);
+        let mut ab = VocalAnalyzer::new(sr);
+        let bass_rms = ab.raw_vocal_rms(&make_stereo(60.0, false), 2);
+        let mut ah = VocalAnalyzer::new(sr);
+        let high_rms = ah.raw_vocal_rms(&make_stereo(8000.0, false), 2);
+        let mut aside = VocalAnalyzer::new(sr);
+        let side_rms = aside.raw_vocal_rms(&make_stereo(1000.0, true), 2);
+
+        assert!(vocal_rms > 0.30, "vocal_rms={vocal_rms}");
+        assert!(vocal_rms > bass_rms * 4.0, "vocal={vocal_rms} bass={bass_rms}");
+        assert!(vocal_rms > high_rms * 2.5, "vocal={vocal_rms} high={high_rms}");
+        assert!(side_rms < 0.01, "side_rms={side_rms}");
+    }
+
+    #[test]
+    fn resampler_finish_flushes_tail_under_1024_frames() {
+        let mut r = AudioResampler::new(44100, 48000, 2);
+        let frames = 300usize;
+        let input = vec![0.25f32; frames * 2];
+        let mut out = Vec::new();
+        r.process_packet(&input, frames, 2, &mut out);
+        assert!(out.is_empty());
+        r.finish(&mut out);
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn downmix_handles_30_40_and_71_skipping_lfe() {
+        let ch3 = [0.0f32, 0.0, 1.0];
+        let mut st = vec![Vec::new(), Vec::new()];
+        mix_packet_to_planar(&ch3, 1, 3, 2, &mut st);
+        assert!(st[0][0] > 0.4 && st[1][0] > 0.4);
+
+        let ch4 = [0.0f32, 0.0, 1.0, 0.0];
+        let mut st4 = vec![Vec::new(), Vec::new()];
+        mix_packet_to_planar(&ch4, 1, 4, 2, &mut st4);
+        assert!(st4[0][0] > 0.4 && st4[1][0] < 0.01);
+
+        let ch71_lfe_only = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+        let mut st71 = vec![Vec::new(), Vec::new()];
+        mix_packet_to_planar(&ch71_lfe_only, 1, 8, 2, &mut st71);
+        assert!(st71[0][0].abs() < 1e-5 && st71[1][0].abs() < 1e-5);
+    }
+
+    #[test]
+    fn spsc_ring_multithreaded_stress_with_clears() {
+        let ring = Arc::new(SpscRing::new(512));
+        let done = Arc::new(AtomicBool::new(false));
+        let rp = Arc::clone(&ring);
+        let dp = Arc::clone(&done);
+        let prod = thread::spawn(move || {
+            let chunk = [0.5f32; 32];
+            for i in 0..10_000 {
+                let _ = rp.push_slice(&chunk);
+                if i % 700 == 0 {
+                    rp.clear();
+                }
+            }
+            dp.store(true, Ordering::Release);
+        });
+        let rc = Arc::clone(&ring);
+        let dc = Arc::clone(&done);
+        let cons = thread::spawn(move || {
+            while !dc.load(Ordering::Acquire) || rc.available() > 0 {
+                if let Some(s) = rc.pop_sample() {
+                    assert!(s.is_finite());
+                } else {
+                    thread::yield_now();
+                }
+            }
+        });
+        prod.join().unwrap();
+        cons.join().unwrap();
     }
 }

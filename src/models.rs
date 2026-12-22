@@ -53,6 +53,74 @@ pub struct LyricEntry {
 }
 
 impl LyricEntry {
+    fn char_weight(c: char) -> (f32, f32) {
+        let lc = c.to_lowercase().next().unwrap_or(c);
+        match lc {
+            'а' | 'е' | 'ё' | 'и' | 'о' | 'у' | 'ы' | 'э' | 'ю' | 'я'
+            | 'a' | 'e' | 'i' | 'o' | 'u' | 'y' => (1.12, 1.0),
+            ',' | ';' | ':' | '.' | '!' | '?' | '—' | '–' => (1.0, 0.0),
+            ' ' => (0.35, 0.0),
+            '-' => (0.50, 0.0),
+            _ if lc.is_alphabetic() => (0.92, 0.0),
+            _ => (0.45, 0.0),
+        }
+    }
+
+    fn text_weight_stats(text: &str) -> (usize, f32, f32) {
+        let mut count = 0usize;
+        let mut sum_w = 0.0f32;
+        let mut syllables = 0.0f32;
+        for c in text.chars() {
+            let (w, v) = Self::char_weight(c);
+            count += 1;
+            sum_w += w;
+            syllables += v;
+        }
+        (count, sum_w.max(1.0), syllables)
+    }
+
+    fn weight_to_char_frac(text: &str, char_count: usize, sum_w: f32, target_w: f32) -> f32 {
+        if char_count == 0 {
+            return target_w.clamp(0.0, 1.0);
+        }
+        let total_chars = char_count as f32;
+        let mut acc_w = 0.0f32;
+        let mut pos_c = target_w;
+        for (idx, c) in text.chars().enumerate() {
+            let (w, _) = Self::char_weight(c);
+            let step = w / sum_w;
+            let next_w = acc_w + step;
+            if target_w <= next_w {
+                let frac = (target_w - acc_w) / step.max(0.0001);
+                pos_c = (idx as f32 + frac) / total_chars;
+                break;
+            }
+            acc_w = next_w;
+            pos_c = (idx + 1) as f32 / total_chars;
+        }
+        pos_c.clamp(0.0, 1.0)
+    }
+
+    pub fn active_span_ms(&self) -> u64 {
+        let raw_span = self.end_ms.saturating_sub(self.start_ms).max(1);
+        let span = raw_span as f32;
+        let (char_count, _, syllables) = Self::text_weight_stats(&self.text);
+        let max_speak_ms = (syllables.max(1.5) * 380.0 + char_count.max(1) as f32 * 54.0).max(1900.0);
+        let target = (span * 0.97).min(max_speak_ms);
+        (target.round() as u64).clamp(1, raw_span)
+    }
+
+    pub fn line_progress_at(&self, now_ms: u64) -> f32 {
+        if now_ms <= self.start_ms {
+            return 0.0;
+        }
+        if now_ms >= self.end_ms {
+            return 1.0;
+        }
+        let span = self.end_ms.saturating_sub(self.start_ms).max(1) as f32;
+        (now_ms.saturating_sub(self.start_ms) as f32 / span).clamp(0.0, 1.0)
+    }
+
     pub fn fill_at(&self, now_ms: u64) -> f32 {
         if now_ms <= self.start_ms {
             return 0.0;
@@ -78,60 +146,112 @@ impl LyricEntry {
             return 1.0;
         }
 
-        let span = self.end_ms.saturating_sub(self.start_ms).max(1) as f32;
         let elapsed = now_ms.saturating_sub(self.start_ms) as f32;
+        let (char_count, sum_w, syllables) = Self::text_weight_stats(&self.text);
+        let raw_span = self.end_ms.saturating_sub(self.start_ms).max(1);
+        let max_speak_ms = (syllables.max(1.5) * 380.0 + char_count.max(1) as f32 * 54.0).max(1900.0);
+        let active_span = ((raw_span as f32 * 0.97).min(max_speak_ms)).max(1.0);
+        let target_w = (elapsed / active_span).clamp(0.0, 1.0);
+        Self::weight_to_char_frac(&self.text, char_count, sum_w, target_w)
+    }
 
-        let chars: Vec<char> = self.text.chars().collect();
-        let total_chars = chars.len().max(1) as f32;
-        let mut weights = Vec::with_capacity(chars.len());
-        let mut syllables = 0.0f32;
-        for &c in &chars {
-            let lc = c.to_lowercase().next().unwrap_or(c);
-            let w = match lc {
-                'а' | 'е' | 'ё' | 'и' | 'о' | 'у' | 'ы' | 'э' | 'ю' | 'я'
-                | 'a' | 'e' | 'i' | 'o' | 'u' | 'y' => {
-                    syllables += 1.0;
-                    1.65
+    pub fn fill_at_with_vocal(
+        &self,
+        now_ms: u64,
+        vocal_env: Option<&[f32]>,
+        env_step_ms: u64,
+    ) -> f32 {
+        if now_ms <= self.start_ms {
+            return 0.0;
+        }
+        if now_ms >= self.end_ms {
+            return 1.0;
+        }
+        if !self.words.is_empty() {
+            return self.fill_at(now_ms);
+        }
+        let raw_span = self.end_ms.saturating_sub(self.start_ms).max(1);
+        let (char_count, sum_w, syllables) = Self::text_weight_stats(&self.text);
+        let max_speak_ms = (syllables.max(1.5) * 380.0 + char_count.max(1) as f32 * 54.0).max(1900.0);
+        let base_span = ((raw_span as f32 * 0.97).min(max_speak_ms).round() as u64).clamp(1, raw_span);
+        let cap_end_ms = self.start_ms.saturating_add(base_span).min(self.end_ms);
+        if now_ms >= cap_end_ms {
+            return 1.0;
+        }
+        let mut effective_span = base_span;
+        let mut vocal_progress: Option<f32> = None;
+        if let Some(env) = vocal_env {
+            if !env.is_empty() && env_step_ms > 0 {
+                let start_idx = (self.start_ms / env_step_ms) as usize;
+                let raw_end_idx = (cap_end_ms / env_step_ms) as usize;
+                if start_idx < env.len() && raw_end_idx > start_idx {
+                    let raw_end_clamped = raw_end_idx.min(env.len() - 1);
+                    let mut last_voiced = None;
+                    for i in (start_idx..=raw_end_clamped).rev() {
+                        if env[i] >= 0.08 {
+                            last_voiced = Some(i);
+                            break;
+                        }
+                    }
+                    if let Some(lv) = last_voiced {
+                        let voiced_ms = (lv as u64 + 1)
+                            .saturating_mul(env_step_ms)
+                            .saturating_add(320);
+                        let min_span = ((base_span as f32 * 0.90).round() as u64)
+                            .max(1000)
+                            .min(base_span);
+                        effective_span = voiced_ms
+                            .saturating_sub(self.start_ms)
+                            .clamp(min_span, base_span);
+                    }
+                    let end_clamped = ((self.start_ms.saturating_add(effective_span) / env_step_ms) as usize)
+                        .min(raw_end_clamped)
+                        .max(start_idx + 1)
+                        .min(env.len() - 1);
+                    let eps = 0.85f32;
+                    let mut total = 0.0f32;
+                    let smooth_at = |idx: usize| -> f32 {
+                        let a = env[idx.saturating_sub(1)].clamp(0.0, 1.0);
+                        let b = env[idx].clamp(0.0, 1.0);
+                        let c = env[(idx + 1).min(env.len() - 1)].clamp(0.0, 1.0);
+                        (a + b * 2.0 + c) * 0.25
+                    };
+                    for i in start_idx..=end_clamped {
+                        total += smooth_at(i) + eps;
+                    }
+                    if total > 0.001 {
+                        let rel = now_ms.saturating_sub(self.start_ms) as f32;
+                        let step_f = env_step_ms as f32;
+                        let mut acc = 0.0f32;
+                        for i in start_idx..=end_clamped {
+                            let b_start = (i as u64 * env_step_ms).saturating_sub(self.start_ms) as f32;
+                            let b_end = b_start + step_f;
+                            let w = smooth_at(i) + eps;
+                            if rel >= b_end {
+                                acc += w;
+                            } else if rel > b_start {
+                                acc += w * ((rel - b_start) / step_f).clamp(0.0, 1.0);
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                        vocal_progress = Some((acc / total).clamp(0.0, 1.0));
+                    }
                 }
-                ',' | ';' | ':' => 2.6,
-                '.' | '!' | '?' => 3.2,
-                '—' | '–' => 2.4,
-                ' ' => 0.55,
-                '-' => 0.85,
-                _ if lc.is_alphabetic() => 0.72,
-                _ => 0.5,
-            };
-            weights.push(w);
-        }
-        let sum_w: f32 = weights.iter().sum::<f32>().max(1.0);
-
-        let est_ms = (syllables.max(2.0) * 190.0 + sum_w * 42.0).max(650.0);
-        let active_span = if span > 4500.0 {
-            est_ms.min(span * 0.82).max((span * 0.55).min(est_ms))
-        } else if span > 2200.0 {
-            est_ms.min(span * 0.90).max(span * 0.68)
-        } else {
-            span * 0.94
-        };
-
-        let lin_t = (elapsed / active_span.max(1.0)).clamp(0.0, 1.0);
-        let ease_t = lin_t * lin_t * (3.0 - 2.0 * lin_t);
-        let target_w = (lin_t * 0.80 + ease_t * 0.20).clamp(0.0, 1.0);
-
-        let mut acc_w = 0.0f32;
-        let mut pos_c = target_w;
-        for (idx, w) in weights.iter().enumerate() {
-            let step = *w / sum_w;
-            let next_w = acc_w + step;
-            if target_w <= next_w {
-                let frac = (target_w - acc_w) / step.max(0.0001);
-                pos_c = (idx as f32 + frac) / total_chars;
-                break;
             }
-            acc_w = next_w;
-            pos_c = (idx + 1) as f32 / total_chars;
         }
-        pos_c.clamp(0.0, 1.0)
+        let effective_end_ms = self.start_ms.saturating_add(effective_span).min(self.end_ms);
+        if now_ms >= effective_end_ms {
+            return 1.0;
+        }
+        let elapsed = now_ms.saturating_sub(self.start_ms) as f32;
+        let lin_t = (elapsed / effective_span.max(1) as f32).clamp(0.0, 1.0);
+        let target_w = match vocal_progress {
+            Some(vp) => (lin_t * 0.82 + vp * 0.18).clamp(0.0, 1.0),
+            None => lin_t,
+        };
+        Self::weight_to_char_frac(&self.text, char_count, sum_w, target_w)
     }
 }
 
@@ -821,5 +941,72 @@ mod tests {
         assert!(parts.iter().any(|p| p == "macan"));
         assert!(parts.iter().any(|p| p == "полка"));
         assert!(!parts.is_empty());
+    }
+
+    #[test]
+    fn line_progress_is_exact_linear_countdown_and_clamped() {
+        let entry = LyricEntry {
+            start_ms: 1000,
+            end_ms: 5000,
+            text: "Проверка линейного прогресса".into(),
+            words: Vec::new(),
+        };
+        assert_eq!(entry.line_progress_at(500), 0.0);
+        assert_eq!(entry.line_progress_at(1000), 0.0);
+        assert!((entry.line_progress_at(2000) - 0.25).abs() < 1e-4);
+        assert!((entry.line_progress_at(3000) - 0.50).abs() < 1e-4);
+        assert!((entry.line_progress_at(4000) - 0.75).abs() < 1e-4);
+        assert_eq!(entry.line_progress_at(5000), 1.0);
+        assert_eq!(entry.line_progress_at(9000), 1.0);
+    }
+
+    #[test]
+    fn fill_at_with_vocal_is_steady_monotonic_and_trims_tail_silence() {
+        let entry = LyricEntry {
+            start_ms: 0,
+            end_ms: 2000,
+            text: "Проверка ровного темпа".into(),
+            words: Vec::new(),
+        };
+        let mut env = vec![0.75f32; 41];
+        for i in 22..=40 {
+            env[i] = 0.02;
+        }
+        let mut prev = 0.0f32;
+        for t in (0..=2000).step_by(50) {
+            let f = entry.fill_at_with_vocal(t, Some(&env), 50);
+            assert!(f + 1e-4 >= prev, "non-monotonic at t={t}: prev={prev} f={f}");
+            prev = f;
+        }
+        assert!(entry.fill_at_with_vocal(1800, Some(&env), 50) >= 0.99);
+
+        let loud_env = vec![0.80f32; 41];
+        let at_25 = entry.fill_at_with_vocal(485, Some(&loud_env), 50);
+        let at_50 = entry.fill_at_with_vocal(970, Some(&loud_env), 50);
+        assert!(at_25 > 0.18 && at_25 < 0.34, "at_25={at_25}");
+        assert!(at_50 > 0.42 && at_50 < 0.60, "at_50={at_50}");
+    }
+
+    #[test]
+    fn short_line_finishes_smoothly_and_full_line_stays_on_tempo() {
+        let short_line = LyricEntry {
+            start_ms: 0,
+            end_ms: 7600,
+            text: "I am alive".into(),
+            words: Vec::new(),
+        };
+        let env_loud = vec![0.85f32; 153];
+        assert!(short_line.fill_at_with_vocal(1000, Some(&env_loud), 50) < 0.55);
+        assert!(short_line.fill_at_with_vocal(2500, Some(&env_loud), 50) >= 0.99);
+
+        let full_line = LyricEntry {
+            start_ms: 0,
+            end_ms: 3150,
+            text: "Спит в падике вся синяя, зову её к себе".into(),
+            words: Vec::new(),
+        };
+        let env_full = vec![0.85f32; 64];
+        let at_half = full_line.fill_at_with_vocal(1530, Some(&env_full), 50);
+        assert!(at_half > 0.44 && at_half < 0.58, "at_half={at_half}");
     }
 }
