@@ -31,7 +31,7 @@ pub struct SourceClient {
 impl SourceClient {
     pub fn new(token: Option<String>) -> Self {
         let http = Client::builder()
-            .user_agent("FckYandex/2.6.3 (Windows desktop player)")
+            .user_agent("FckYandex/2.7.1 (Windows desktop player)")
             .pool_max_idle_per_host(6)
             .pool_idle_timeout(Duration::from_secs(60))
             .timeout(Duration::from_secs(15))
@@ -39,7 +39,7 @@ impl SourceClient {
             .build()
             .expect("reqwest client init");
         let media = Client::builder()
-            .user_agent("FckYandex/2.6.3 (Windows desktop player)")
+            .user_agent("FckYandex/2.7.1 (Windows desktop player)")
             .pool_max_idle_per_host(4)
             .pool_idle_timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(10))

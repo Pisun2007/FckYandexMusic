@@ -707,6 +707,13 @@ pub fn load_cache_enabled() -> bool {
     }
 }
 
+pub fn load_hotkeys_enabled() -> bool {
+    match load_setting("hotkeys_enabled") {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes" | "вкл"),
+        None => true,
+    }
+}
+
 pub fn load_bg_theme() -> String {
     load_setting("bg_theme").unwrap_or_else(|| "none".to_string())
 }
@@ -729,6 +736,7 @@ pub fn save_setting(key: &str, value: &str) {
 pub struct GlobalHotkeyManager {
     tx: Sender<(HotkeyAction, Option<HotkeySpec>)>,
     paused: Arc<AtomicBool>,
+    enabled: Arc<AtomicBool>,
 }
 
 fn hotkey_slot(action: HotkeyAction) -> usize {
@@ -808,6 +816,7 @@ impl GlobalHotkeyManager {
     {
         let (tx, rx) = mpsc::channel::<(HotkeyAction, Option<HotkeySpec>)>();
         let paused = Arc::new(AtomicBool::new(false));
+        let enabled = Arc::new(AtomicBool::new(true));
         let slots: Arc<Mutex<[Option<HotkeySpec>; 3]>> = Arc::new(Mutex::new([
             initial_mute,
             initial_prev,
@@ -825,6 +834,7 @@ impl GlobalHotkeyManager {
         let slots_poll = Arc::clone(&slots);
         let cb_poll = Arc::clone(&trigger_cb);
         let paused_bg = Arc::clone(&paused);
+        let enabled_bg = Arc::clone(&enabled);
 
         thread::spawn(move || {
             let mut prev_active = [false; 3];
@@ -842,6 +852,11 @@ impl GlobalHotkeyManager {
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => return,
                     }
+                }
+                if !enabled_bg.load(Ordering::Relaxed) {
+                    prev_active = [false; 3];
+                    thread::sleep(std::time::Duration::from_millis(80));
+                    continue;
                 }
                 if paused_bg.load(Ordering::Relaxed) {
                     prev_active = [true; 3];
@@ -870,7 +885,11 @@ impl GlobalHotkeyManager {
             }
         });
 
-        Self { tx, paused }
+        Self { tx, paused, enabled }
+    }
+
+    pub fn set_enabled(&self, e: bool) {
+        self.enabled.store(e, Ordering::Relaxed);
     }
 
     pub fn set_paused(&self, p: bool) {

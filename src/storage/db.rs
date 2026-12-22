@@ -877,6 +877,24 @@ impl Database {
         out
     }
 
+    pub fn blocked_artists_list(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT artist_name FROM blocked_artists ORDER BY blocked_at DESC")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for r in rows.flatten() {
+                    let t = r.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn disliked_artists(&self) -> HashSet<String> {
         let mut out = HashSet::new();
         if let Ok(mut stmt) = self.conn.prepare(

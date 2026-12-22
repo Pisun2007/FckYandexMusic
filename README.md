@@ -4,7 +4,7 @@
 
 **Нативный музыкальный плеер для Windows на Rust**
 
-[![Release](https://img.shields.io/badge/release-v2.6.3-f43f5e?style=flat-square)](https://github.com/Pisun2007/FckYandexMusic/releases)
+[![Release](https://img.shields.io/badge/release-v2.7.1-f43f5e?style=flat-square)](https://github.com/Pisun2007/FckYandexMusic/releases)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0ea5e9?style=flat-square)](#установка)
 [![License](https://img.shields.io/badge/license-MIT-8b5cf6?style=flat-square)](LICENSE)
 [![VirusTotal](https://img.shields.io/badge/VirusTotal-scan-394EFF?style=flat-square&logo=virustotal&logoColor=white)](https://www.virustotal.com/gui/file-analysis/OWEyYzZiYzlkYTQ5OTdhZjU1ZmIzYzE3MjdkMTFlMWQ6MTc5Nzg4MjMyNA==)

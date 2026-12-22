@@ -66,7 +66,7 @@ pub async fn fetch_lyrics(
     if !bare_title.is_empty() && !title_candidates.contains(&bare_title.as_str()) {
         title_candidates.push(bare_title.as_str());
     }
-    let (lrc_res, zvuk_res) = tokio::join!(
+    let (lrc_res, zvuk_res, audset_ru_res) = tokio::join!(
         fetch_lrclib_lyrics(
             http,
             &title_candidates,
@@ -77,7 +77,8 @@ pub async fn fetch_lyrics(
             &clean_title,
             duration_secs,
         ),
-        fetch_zvuk_lyrics(&title_candidates, &primary_artist, duration_secs)
+        fetch_zvuk_lyrics(&title_candidates, &primary_artist, duration_secs),
+        fetch_audset_ru_lyrics(http, &title_candidates, &primary_artist, duration_secs)
     );
 
     if let Some(p) = lrc_res.as_ref().filter(|p| p.has_synced) {
@@ -88,10 +89,30 @@ pub async fn fetch_lyrics(
             return Ok(Some(p.clone()));
         }
     }
+    if let Ok(Some(p)) = audset_ru_res.as_ref() {
+        if p.has_synced {
+            return Ok(Some(p.clone()));
+        }
+    }
+
+    let audset_net_res =
+        fetch_audset_net_lyrics(http, &title_candidates, &primary_artist, duration_secs).await;
+    if let Ok(Some(p)) = audset_net_res.as_ref() {
+        if p.has_synced {
+            return Ok(Some(p.clone()));
+        }
+    }
+
     if let Some(p) = lrc_res {
         return Ok(Some(p));
     }
     if let Ok(Some(p)) = zvuk_res {
+        return Ok(Some(p));
+    }
+    if let Ok(Some(p)) = audset_ru_res {
+        return Ok(Some(p));
+    }
+    if let Ok(Some(p)) = audset_net_res {
         return Ok(Some(p));
     }
 
@@ -529,6 +550,446 @@ async fn fetch_zvuk_lyrics(
     Ok(plain_fallback)
 }
 
+fn parse_audset_ru_search_html(html: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    let marker = "class=\"track-name\"";
+    while let Some(pos) = rest.find(marker) {
+        let after = &rest[pos + marker.len()..];
+        let Some(href_rel) = after.find("href=\"/track/") else {
+            rest = after;
+            continue;
+        };
+        let id_start = href_rel + "href=\"/track/".len();
+        let after_id = &after[id_start..];
+        let Some(id_end) = after_id.find('"') else {
+            rest = after_id;
+            continue;
+        };
+        let id = after_id[..id_end].trim();
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            rest = &after_id[id_end..];
+            continue;
+        }
+        let Some(gt) = after_id[id_end..].find('>') else {
+            rest = &after_id[id_end..];
+            continue;
+        };
+        let title_start = &after_id[id_end + gt + 1..];
+        let Some(title_end) = title_start.find("</a>") else {
+            rest = title_start;
+            continue;
+        };
+        let title = decode_html_entities(&strip_html_tags(&title_start[..title_end]))
+            .trim()
+            .to_string();
+        let tail = &title_start[title_end + 4..];
+        let limit = tail.len().min(600);
+        let artists = if let Some(ap) = tail[..limit].find("class=\"track-artists\"") {
+            let a_after = &tail[ap..];
+            if let Some(agt) = a_after.find('>') {
+                let a_inner = &a_after[agt + 1..];
+                if let Some(a_end) = a_inner.find("</div>") {
+                    decode_html_entities(&strip_html_tags(&a_inner[..a_end]))
+                        .trim()
+                        .to_string()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        if !title.is_empty() {
+            out.push((id.to_string(), title, artists));
+        }
+        rest = tail;
+    }
+    out
+}
+
+fn parse_audset_ru_karaoke_json(val: &Value, duration_secs: i32) -> Option<LyricsPayload> {
+    let arr = val.as_array()?;
+    let dur_ms = (duration_secs.max(0) as u64) * 1000;
+    let mut rows: Vec<(u64, u64, String)> = Vec::new();
+    for item in arr {
+        let Some(pair) = item.as_array() else { continue };
+        if pair.len() < 3 {
+            continue;
+        }
+        let start_ms = pair[0]
+            .as_u64()
+            .or_else(|| pair[0].as_f64().map(|x| x.max(0.0).round() as u64));
+        let Some(start_ms) = start_ms else { continue };
+        let end_ms = pair[1]
+            .as_u64()
+            .or_else(|| pair[1].as_f64().map(|x| x.max(0.0).round() as u64))
+            .unwrap_or(start_ms + 3000);
+        let text = pair[2].as_str().unwrap_or("").trim();
+        if text.is_empty() || is_paywall_lyrics(text) {
+            continue;
+        }
+        rows.push((start_ms, end_ms, text.to_string()));
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by_key(|(s, _, _)| *s);
+    let mut lines = Vec::with_capacity(rows.len());
+    for i in 0..rows.len() {
+        let (start_ms, raw_end, ref text) = rows[i];
+        let mut end_ms = raw_end.max(start_ms + 300);
+        if i + 1 < rows.len() {
+            let next_start = rows[i + 1].0;
+            if next_start > start_ms + 300 && end_ms > next_start {
+                end_ms = next_start;
+            }
+        } else if dur_ms > start_ms && end_ms > dur_ms {
+            end_ms = dur_ms;
+        }
+        lines.push(LyricEntry {
+            start_ms,
+            end_ms,
+            text: text.clone(),
+            words: Vec::new(),
+        });
+    }
+    let plain_lines = lines.iter().map(|l| l.text.clone()).collect();
+    Some(LyricsPayload {
+        has_synced: true,
+        lines,
+        plain_lines,
+    })
+}
+
+fn parse_audset_ru_lyrics_html(html: &str) -> Option<Vec<String>> {
+    let pos = html
+        .find("class=\"track-lyrics-text\"")
+        .or_else(|| html.find("class='track-lyrics-text'"))?;
+    let after = &html[pos..];
+    let gt = after.find('>')?;
+    let inner = &after[gt + 1..];
+    let end = inner.find("</p>")?;
+    let with_nl = inner[..end]
+        .replace("<br />", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br>", "\n");
+    let cleaned = decode_html_entities(&strip_html_tags(&with_nl));
+    let lines: Vec<String> = cleaned
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && !is_paywall_lyrics(l))
+        .collect();
+    if lines.len() >= 2 { Some(lines) } else { None }
+}
+
+fn audset_match_score(cand_title: &str, cand_artist: &str, want_title: &str, want_artist: &str) -> Option<i32> {
+    let ht = fold_ru_yo(cand_title);
+    let ha = fold_ru_yo(cand_artist);
+    if want_title.is_empty() || ht.is_empty() {
+        return None;
+    }
+    let title_exact = ht == want_title;
+    let title_ok = title_exact || ht.contains(want_title) || want_title.contains(&ht);
+    if !title_ok {
+        return None;
+    }
+    let artist_exact = !want_artist.is_empty() && ha == want_artist;
+    let artist_token = !want_artist.is_empty()
+        && ha
+            .split([',', '&', ';'])
+            .any(|p| p.trim() == want_artist);
+    let artist_ok = want_artist.is_empty()
+        || artist_exact
+        || artist_token
+        || (!ha.is_empty() && (ha.contains(want_artist) || want_artist.contains(&ha)));
+    if !artist_ok {
+        return None;
+    }
+    let mut score = 0;
+    if title_exact {
+        score += 4;
+    } else {
+        score += 1;
+    }
+    if artist_exact {
+        score += 4;
+    } else if artist_token {
+        score += 3;
+    } else if !want_artist.is_empty() {
+        score += 1;
+    }
+    Some(score)
+}
+
+async fn fetch_audset_ru_lyrics(
+    http: &Client,
+    title_candidates: &[&str],
+    primary_artist: &str,
+    duration_secs: i32,
+) -> Result<Option<LyricsPayload>, String> {
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    let want_artist = fold_ru_yo(primary_artist);
+    let mut queries: Vec<String> = Vec::new();
+    if let Some(&first_t) = title_candidates.first() {
+        if !primary_artist.is_empty() && !first_t.trim().is_empty() {
+            queries.push(format!("{} {}", primary_artist.trim(), first_t.trim()));
+        }
+    }
+    for &t in title_candidates {
+        let t = t.trim();
+        if !t.is_empty() && !queries.iter().any(|x| x == t) {
+            queries.push(t.to_string());
+        }
+    }
+    let mut scored_ids: Vec<(i32, String)> = Vec::new();
+    for q in &queries {
+        let resp = match http
+            .get("https://audset.ru/search.php")
+            .query(&[("q", q.as_str())])
+            .header("User-Agent", ua)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(html) = resp.text().await else {
+            continue;
+        };
+        for (id, title, artists) in parse_audset_ru_search_html(&html) {
+            let best = title_candidates
+                .iter()
+                .filter_map(|t| audset_match_score(&title, &artists, &fold_ru_yo(t), &want_artist))
+                .max();
+            if let Some(sc) = best {
+                if !scored_ids.iter().any(|(_, existing)| existing == &id) {
+                    scored_ids.push((sc, id));
+                }
+            }
+        }
+        if !scored_ids.is_empty() {
+            break;
+        }
+    }
+    scored_ids.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut plain_fallback: Option<LyricsPayload> = None;
+    for (_, id) in scored_ids.into_iter().take(3) {
+        let k_url = format!("https://audset.ru/karaoke/{}", id);
+        if let Ok(resp) = http.get(&k_url).header("User-Agent", ua).send().await {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(p) = parse_audset_ru_karaoke_json(&val, duration_secs) {
+                        return Ok(Some(p));
+                    }
+                }
+            }
+        }
+        if plain_fallback.is_none() {
+            let p_url = format!("https://audset.ru/track/{}", id);
+            if let Ok(resp) = http.get(&p_url).header("User-Agent", ua).send().await {
+                if resp.status().is_success() {
+                    if let Ok(html) = resp.text().await {
+                        if let Some(lines) = parse_audset_ru_lyrics_html(&html) {
+                            plain_fallback = Some(LyricsPayload {
+                                has_synced: false,
+                                lines: Vec::new(),
+                                plain_lines: lines,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(plain_fallback)
+}
+
+fn parse_audset_net_lyrics_json(val: &Value, duration_secs: i32) -> Option<LyricsPayload> {
+    let dur_ms = (duration_secs.max(0) as u64) * 1000;
+    if let Some(arr) = val.get("synchronized_lyrics").and_then(|v| v.as_array()) {
+        let mut rows: Vec<(u64, u64, String)> = Vec::new();
+        for item in arr {
+            let Some(start_s) = item.get("time").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            let start_ms = (start_s.max(0.0) * 1000.0).round() as u64;
+            let end_ms = item
+                .get("end")
+                .and_then(|v| v.as_f64())
+                .map(|e| (e.max(0.0) * 1000.0).round() as u64)
+                .unwrap_or(start_ms + 3000);
+            let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if text.is_empty() || is_paywall_lyrics(text) {
+                continue;
+            }
+            rows.push((start_ms, end_ms, text.to_string()));
+        }
+        if !rows.is_empty() {
+            rows.sort_by_key(|(s, _, _)| *s);
+            let mut lines = Vec::with_capacity(rows.len());
+            for i in 0..rows.len() {
+                let (start_ms, raw_end, ref text) = rows[i];
+                let mut end_ms = raw_end.max(start_ms + 300);
+                if i + 1 < rows.len() {
+                    let next_start = rows[i + 1].0;
+                    if next_start > start_ms + 300 && end_ms > next_start {
+                        end_ms = next_start;
+                    }
+                } else if dur_ms > start_ms && end_ms > dur_ms {
+                    end_ms = dur_ms;
+                }
+                lines.push(LyricEntry {
+                    start_ms,
+                    end_ms,
+                    text: text.clone(),
+                    words: Vec::new(),
+                });
+            }
+            let plain_lines = lines.iter().map(|l| l.text.clone()).collect();
+            return Some(LyricsPayload {
+                has_synced: true,
+                lines,
+                plain_lines,
+            });
+        }
+    }
+    let raw = val.get("lyrics").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if raw.is_empty() || is_paywall_lyrics(raw) {
+        return None;
+    }
+    let plain_lines: Vec<String> = raw
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && !is_paywall_lyrics(l))
+        .collect();
+    if plain_lines.is_empty() {
+        None
+    } else {
+        Some(LyricsPayload {
+            has_synced: false,
+            lines: Vec::new(),
+            plain_lines,
+        })
+    }
+}
+
+async fn fetch_audset_net_lyrics(
+    http: &Client,
+    title_candidates: &[&str],
+    primary_artist: &str,
+    duration_secs: i32,
+) -> Result<Option<LyricsPayload>, String> {
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    let want_artist = fold_ru_yo(primary_artist);
+    let mut queries: Vec<String> = Vec::new();
+    if let Some(&first_t) = title_candidates.first() {
+        if !primary_artist.is_empty() && !first_t.trim().is_empty() {
+            queries.push(format!("{} {}", primary_artist.trim(), first_t.trim()));
+        }
+    }
+    for &t in title_candidates {
+        let t = t.trim();
+        if !t.is_empty() && !queries.iter().any(|x| x == t) {
+            queries.push(t.to_string());
+        }
+    }
+    let mut scored_ids: Vec<(i32, i32, String)> = Vec::new();
+    for q in &queries {
+        let resp = match http
+            .get("https://audset.net/api/v1/search")
+            .query(&[("q", q.as_str())])
+            .header("User-Agent", ua)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            continue;
+        };
+        let Some(arr) = val.get("data").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in arr {
+            let id = match item.get("id") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => continue,
+            };
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let mut artists = item
+                .get("artists")
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|x| x.get("name").and_then(|n| n.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            if artists.is_empty() {
+                artists = item
+                    .get("artist")
+                    .and_then(|a| a.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+            let best = title_candidates
+                .iter()
+                .filter_map(|t| audset_match_score(title, &artists, &fold_ru_yo(t), &want_artist))
+                .max();
+            if let Some(sc) = best {
+                let d = item.get("duration").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let diff = if duration_secs > 0 && d > 0 {
+                    (duration_secs - d).abs()
+                } else {
+                    60
+                };
+                if !scored_ids.iter().any(|(_, _, existing)| existing == &id) {
+                    scored_ids.push((sc, diff, id));
+                }
+            }
+        }
+        if !scored_ids.is_empty() {
+            break;
+        }
+    }
+    scored_ids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut plain_fallback: Option<LyricsPayload> = None;
+    for (_, _, id) in scored_ids.into_iter().take(3) {
+        let url = format!("https://audset.net/api/v1/tracks/{}/lyrics", id);
+        let Ok(resp) = http.get(&url).header("User-Agent", ua).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            continue;
+        };
+        if let Some(p) = parse_audset_net_lyrics_json(&val, duration_secs) {
+            if p.has_synced {
+                return Ok(Some(p));
+            }
+            if plain_fallback.is_none() {
+                plain_fallback = Some(p);
+            }
+        }
+    }
+    Ok(plain_fallback)
+}
+
 fn slugify_lirik(s: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -900,6 +1361,8 @@ fn strip_html_tags(s: &str) -> String {
 fn decode_html_entities(s: &str) -> String {
     s.replace("&amp;", "&")
         .replace("&quot;", "\"")
+        .replace("&#34;", "\"")
+        .replace("&#039;", "'")
         .replace("&#x27;", "'")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
@@ -908,6 +1371,8 @@ fn decode_html_entities(s: &str) -> String {
         .replace("&nbsp;", " ")
         .replace("&#x2019;", "’")
         .replace("&#8217;", "’")
+        .replace("&#x2014;", "—")
+        .replace("&#8212;", "—")
 }
 
 fn parse_lrclib_object(val: &Value, duration_secs: i32) -> Option<LyricsPayload> {
@@ -1156,5 +1621,46 @@ mod tests {
             "plainLyrics": "Подключите подписку на Плюс, чтобы видеть тексты"
         });
         assert!(parse_lrclib_object(&paywall, 120).is_none());
+    }
+
+    #[test]
+    fn parses_audset_ru_search_karaoke_and_plain() {
+        let html = r#"<div class="track-title-row"><a class="track-name" href="/track/13756897">февральские холода</a></div><div class="track-artists"><a href="/artist/460892">nexizes</a></div>"#;
+        let items = parse_audset_ru_search_html(html);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0, "13756897");
+        assert_eq!(items[0].1, "февральские холода");
+        assert_eq!(items[0].2, "nexizes");
+        assert!(audset_match_score(&items[0].1, &items[0].2, "февральские холода", "nexizes").is_some());
+
+        let kj = serde_json::json!([
+            [14378, 18070, "Ты мой никотин, моя аллергия"],
+            [18157, 21872, "Скипаю с собою, меняю все города"]
+        ]);
+        let p = parse_audset_ru_karaoke_json(&kj, 109).unwrap();
+        assert!(p.has_synced);
+        assert_eq!(p.lines.len(), 2);
+        assert_eq!(p.lines[0].start_ms, 14378);
+        assert_eq!(p.lines[1].text, "Скипаю с собою, меняю все города");
+
+        let ph = r#"<p class="track-lyrics-text">Строка 1<br>Строка 2 &amp; 3</p>"#;
+        let pl = parse_audset_ru_lyrics_html(ph).unwrap();
+        assert_eq!(pl, vec!["Строка 1", "Строка 2 & 3"]);
+    }
+
+    #[test]
+    fn parses_audset_net_synced_and_plain_json() {
+        let v = serde_json::json!({
+            "lyrics": "Строка 1\nСтрока 2",
+            "synchronized_lyrics": [
+                {"time": 14.439, "end": 18.18, "text": "Строка 1"},
+                {"time": 18.18, "end": 22.0, "text": "Строка 2"}
+            ]
+        });
+        let p = parse_audset_net_lyrics_json(&v, 109).unwrap();
+        assert!(p.has_synced);
+        assert_eq!(p.lines.len(), 2);
+        assert_eq!(p.lines[0].start_ms, 14439);
+        assert_eq!(p.lines[0].end_ms, 18180);
     }
 }

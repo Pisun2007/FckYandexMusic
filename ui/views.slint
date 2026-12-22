@@ -691,7 +691,11 @@ export component SavedView inherits Rectangle {
 
 export component DislikedView inherits Rectangle {
     in property <[TrackItem]> disliked-tracks;
+    in property <[string]> blocked-artists;
+    in-out property <int> active-tab: 0;
     callback restore-track(string);
+    callback unblock-artist(string);
+    callback open-artist(string, string);
     callback more-track(TrackItem, length, length);
 
     background: transparent;
@@ -708,12 +712,71 @@ export component DislikedView inherits Rectangle {
             spacing: 20px;
             alignment: start;
 
-            ViewHeader {
-                title: "Не нравится";
-                subtitle: "Эти треки исключены из «Моей волны», а вес их артистов понижен. Верните любой трек одним нажатием.";
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 16px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text {
+                        text: "Не нравится";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-sans;
+                        font-size: Theme.text-h1;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.active-tab == 0
+                            ? "Эти треки исключены из «Моей волны», а вес их артистов понижен. Верните любой трек одним нажатием."
+                            : "Исполнители, скрытые через «Больше не рекомендовать от этого исполнителя».";
+                        color: Theme.text-secondary;
+                        font-size: Theme.text-body;
+                        wrap: word-wrap;
+                    }
+                }
+
+                Rectangle {
+                    height: 36px;
+                    width: dl-tabs.preferred-width + 8px;
+                    y: 6px;
+                    border-radius: 18px;
+                    background: Theme.surface-control;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    dl-tabs := HorizontalLayout {
+                        padding: 3px;
+                        spacing: 4px;
+
+                        for label[idx] in ["Треки", "Заблокированные исполнители"] : Rectangle {
+                            property <bool> act: root.active-tab == idx;
+                            height: 28px;
+                            min-width: dt.preferred-width + 26px;
+                            border-radius: 14px;
+                            background: act ? Theme.surface-pill-active : (dt-ta.has-hover ? Theme.surface-card-hover : transparent);
+                            animate background { duration: Theme.dur-hover; easing: ease-out; }
+
+                            dt := Text {
+                                text: label;
+                                color: act ? Theme.text-on-light : (dt-ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+                                font-size: Theme.text-caption;
+                                font-weight: act ? 700 : 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                animate color { duration: Theme.dur-hover; easing: ease-out; }
+                            }
+
+                            dt-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.active-tab = idx; }
+                            }
+                        }
+                    }
+                }
             }
 
-            if root.disliked-tracks.length == 0 : Rectangle {
+            if root.active-tab == 0 && root.disliked-tracks.length == 0 : Rectangle {
                 height: 180px;
                 border-radius: Theme.radius-panel;
                 background: Theme.surface-card;
@@ -741,7 +804,7 @@ export component DislikedView inherits Rectangle {
                 }
             }
 
-            VerticalLayout {
+            if root.active-tab == 0 : VerticalLayout {
                 spacing: 8px;
                 for tr in root.disliked-tracks : HorizontalLayout {
                     spacing: 10px;
@@ -758,9 +821,11 @@ export component DislikedView inherits Rectangle {
                         width: 148px;
                         height: 60px;
                         border-radius: Theme.radius-card;
-                        background: res-ta.has-hover ? Theme.surface-control-hover : Theme.surface-card;
+                        background: res-ta.pressed ? Theme.surface-control-press : (res-ta.has-hover ? Theme.surface-control-hover : Theme.surface-card);
                         border-width: 1px;
                         border-color: res-ta.has-hover ? Theme.border-strong : Theme.border-subtle;
+                        animate background { duration: Theme.dur-hover; easing: ease-out; }
+                        animate border-color { duration: Theme.dur-hover; easing: ease-out; }
 
                         HorizontalLayout {
                             alignment: center;
@@ -787,6 +852,129 @@ export component DislikedView inherits Rectangle {
                         res-ta := TouchArea {
                             mouse-cursor: pointer;
                             clicked => { root.restore-track(tr.key); }
+                        }
+                    }
+                }
+            }
+
+            if root.active-tab == 1 && root.blocked-artists.length == 0 : Rectangle {
+                height: 180px;
+                border-radius: Theme.radius-panel;
+                background: Theme.surface-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        alignment: center;
+                        VecIcon {
+                            commands: Icons.check;
+                            icon-size: 28px;
+                            stroke-color: Theme.success;
+                        }
+                    }
+                    Text {
+                        text: "Заблокированных исполнителей нет";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-title;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            if root.active-tab == 1 : VerticalLayout {
+                spacing: 8px;
+                for name in root.blocked-artists : HorizontalLayout {
+                    spacing: 10px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 60px;
+                        border-radius: Theme.radius-card;
+                        background: ba-ta.has-hover ? Theme.surface-card-hover : Theme.surface-card;
+                        border-width: 1px;
+                        border-color: ba-ta.has-hover ? Theme.border-strong : Theme.border-subtle;
+                        animate background { duration: Theme.dur-hover; easing: ease-out; }
+                        animate border-color { duration: Theme.dur-hover; easing: ease-out; }
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 16px;
+                            spacing: 12px;
+                            alignment: start;
+
+                            Rectangle {
+                                width: 36px;
+                                height: 36px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 18px;
+                                background: Theme.dislike-soft;
+
+                                VecIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    commands: Icons.ban;
+                                    icon-size: 16px;
+                                    stroke-color: Theme.dislike;
+                                }
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: name;
+                                color: ba-ta.has-hover ? Theme.accent-hover : Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                animate color { duration: Theme.dur-hover; easing: ease-out; }
+                            }
+                        }
+
+                        ba-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-artist(name, ""); }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 172px;
+                        height: 60px;
+                        border-radius: Theme.radius-card;
+                        background: unb-ta.pressed ? Theme.surface-control-press : (unb-ta.has-hover ? Theme.surface-control-hover : Theme.surface-card);
+                        border-width: 1px;
+                        border-color: unb-ta.has-hover ? Theme.border-strong : Theme.border-subtle;
+                        animate background { duration: Theme.dur-hover; easing: ease-out; }
+                        animate border-color { duration: Theme.dur-hover; easing: ease-out; }
+
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 7px;
+                            Rectangle {
+                                width: 15px;
+                                background: transparent;
+                                VecIcon {
+                                    y: (parent.height - self.height) / 2;
+                                    commands: Icons.undo;
+                                    icon-size: 14px;
+                                    stroke-color: Theme.text-primary;
+                                }
+                            }
+                            Text {
+                                text: "Разблокировать";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-card;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        unb-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.unblock-artist(name); }
                         }
                     }
                 }
@@ -1254,8 +1442,9 @@ component HotkeyRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> description;
     in property <string> label;
-        in property <bool> recording: false;
+    in property <bool> recording: false;
     in property <string> recording-label: "";
+    in property <bool> dimmed: false;
     callback toggle-record();
     callback clear();
 
@@ -1271,12 +1460,16 @@ component HotkeyRow inherits HorizontalLayout {
             color: Theme.text-primary;
             font-size: Theme.text-body;
             font-weight: 500;
+            opacity: root.dimmed ? 0.52 : 1.0;
+            animate opacity { duration: Theme.dur-hover; easing: ease-out; }
         }
         if root.description != "" : Text {
             text: root.description;
             color: Theme.text-secondary;
             font-size: Theme.text-caption;
             wrap: word-wrap;
+            opacity: root.dimmed ? 0.52 : 1.0;
+            animate opacity { duration: Theme.dur-hover; easing: ease-out; }
         }
     }
 
@@ -1288,6 +1481,8 @@ component HotkeyRow inherits HorizontalLayout {
             min-width: hk-txt.preferred-width + 32px;
             y: 2px;
             border-radius: Theme.radius-pill;
+            opacity: root.dimmed ? 0.52 : 1.0;
+            animate opacity { duration: Theme.dur-hover; easing: ease-out; }
             background: root.recording
                 ? Theme.accent-soft
                 : (hk-ta.has-hover ? Theme.surface-control-hover : Theme.surface-control);
@@ -1319,6 +1514,8 @@ component HotkeyRow inherits HorizontalLayout {
             height: 34px;
             y: 2px;
             border-radius: 17px;
+            opacity: root.dimmed ? 0.52 : 1.0;
+            animate opacity { duration: Theme.dur-hover; easing: ease-out; }
             background: hkc-ta.has-hover ? Theme.surface-control-hover : Theme.surface-control;
             border-width: 1px;
             border-color: Theme.border-subtle;
@@ -1355,6 +1552,7 @@ export component SettingsView inherits Rectangle {
     in property <image> preview-carbon;
     in property <image> preview-midnight;
     in property <int> local-tracks-count: 0;
+    in-out property <bool> hotkeys-enabled: true;
     in property <string> mute-hotkey-label: "Не задано";
     in property <string> prev-hotkey-label: "Не задано";
     in property <string> next-hotkey-label: "Не задано";
@@ -1382,6 +1580,7 @@ export component SettingsView inherits Rectangle {
     callback export-playlist();
     callback toggle-fck-enabled(bool);
     callback refresh-fck-list();
+    callback toggle-hotkeys-enabled(bool);
     callback toggle-record-hotkey(string);
     callback clear-hotkey(string);
     callback toggle-reduced-motion(bool);
@@ -2068,6 +2267,7 @@ export component SettingsView inherits Rectangle {
                     spacing: 12px;
 
                     HotkeyRow {
+                        dimmed: !root.hotkeys-enabled;
                         title: "Выключить звук";
                         description: "Мут громкости (для мега сильных игроков)";
                         label: root.mute-hotkey-label;
@@ -2080,6 +2280,7 @@ export component SettingsView inherits Rectangle {
                     Rectangle { height: 1px; background: Theme.border-subtle; }
 
                     HotkeyRow {
+                        dimmed: !root.hotkeys-enabled;
                         title: "Предыдущий трек";
                         description: "";
                         label: root.prev-hotkey-label;
@@ -2092,6 +2293,7 @@ export component SettingsView inherits Rectangle {
                     Rectangle { height: 1px; background: Theme.border-subtle; }
 
                     HotkeyRow {
+                        dimmed: !root.hotkeys-enabled;
                         title: "Следующий трек";
                         description: "";
                         label: root.next-hotkey-label;
@@ -2099,6 +2301,31 @@ export component SettingsView inherits Rectangle {
             recording-label: root.recording-hotkey-label;
                         toggle-record => { root.toggle-record-hotkey("next"); }
                         clear => { root.clear-hotkey("next"); }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "Горячие клавиши";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 500;
+                            }
+                            Text {
+                                text: "Включает или отключает глобальные сочетания клавиш";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                            }
+                        }
+                        TogglePill {
+                            label: root.hotkeys-enabled ? "Вкл" : "Выкл";
+                            checked <=> root.hotkeys-enabled;
+                            toggled(v) => { root.toggle-hotkeys-enabled(v); }
+                        }
                     }
 
                     Rectangle { height: 1px; background: Theme.border-subtle; }

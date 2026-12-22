@@ -53,6 +53,7 @@ export component MainWindow inherits Window {
 
     in-out property <int> active-page: 0;
     in-out property <int> history-tab: 0;
+    in-out property <int> disliked-tab: 0;
     in-out property <bool> fullscreen-open: false;
     in-out property <int> fullscreen-mode: 0;
     in-out property <bool> home-karaoke-open: false;
@@ -105,6 +106,7 @@ export component MainWindow inherits Window {
     in property <image> theme-preview-carbon;
     in property <image> theme-preview-midnight;
     in property <image> sugar-cloud-bg;
+    in-out property <bool> hotkeys-enabled: true;
     in property <string> mute-hotkey-label: "Не задано";
     in property <string> prev-hotkey-label: "Не задано";
     in property <string> next-hotkey-label: "Не задано";
@@ -132,6 +134,7 @@ export component MainWindow inherits Window {
     in property <int> liked-total-count;
     in property <bool> saved-has-more: false;
     in property <[TrackItem]> disliked-tracks;
+    in property <[string]> blocked-artists;
     in property <[TrackItem]> search-results;
     in property <bool> search-has-more: false;
     in property <[TrackItem]> history-listened;
@@ -146,6 +149,17 @@ export component MainWindow inherits Window {
     in property <int> active-lyric-index: 0;
     in property <[LyricLine]> home-lyrics;
     in property <[string]> plain-lyrics;
+
+    in property <bool> fs-is-preview: false;
+    in property <TrackItem> fs-track;
+    in property <bool> fs-has-backdrop: false;
+    in property <image> fs-backdrop-image;
+    in property <[float]> fs-waveform-bars;
+    in property <[LyricLine]> fs-lyrics;
+    in property <int> fs-active-lyric-index: 0;
+    in property <[string]> fs-plain-lyrics;
+    in property <bool> fs-lyrics-loading: false;
+    in property <string> fs-lyrics-status: "";
 
     in property <string> artist-view-name: "";
     in property <string> artist-view-genre: "";
@@ -195,8 +209,11 @@ export component MainWindow inherits Window {
     callback toggle-like-track(string);
     callback dislike-track(string);
     callback restore-disliked(string);
+    callback unblock-artist(string);
     callback block-track-artist(string);
     callback open-track-lyrics(string, int);
+    callback clear-lyrics-preview();
+    callback play-lyrics-preview();
     callback copy-track-text(string);
     callback play-track(string);
     callback play-track-from-search(string);
@@ -246,6 +263,7 @@ export component MainWindow inherits Window {
     callback auth-continue-offline();
     callback toggle-fck-enabled(bool);
     callback refresh-fck-list();
+    callback toggle-hotkeys-enabled(bool);
     callback toggle-record-hotkey(string);
     callback clear-hotkey(string);
     callback capture-hotkey(string, string, bool, bool, bool);
@@ -336,6 +354,7 @@ export component MainWindow inherits Window {
                 }
                 if (root.fullscreen-open) {
                     root.fullscreen-open = false;
+                    root.clear-lyrics-preview();
                     return accept;
                 }
                 if (root.home-karaoke-open) {
@@ -734,7 +753,7 @@ export component MainWindow inherits Window {
                                     active: root.active-page == 4 && !root.fullscreen-open;
                                     active-color: Theme.dislike;
                                     tint-inactive: false;
-                                    badge-count: root.disliked-tracks.length;
+                                    badge-count: root.disliked-tracks.length + root.blocked-artists.length;
                                     badge-color: Theme.dislike;
                                     badge-ink: #070a12;
                                     tooltip: "Не нравится";
@@ -1138,6 +1157,7 @@ export component MainWindow inherits Window {
                                         hero-ta := TouchArea {
                                             mouse-cursor: pointer;
                                             clicked => {
+                                                root.clear-lyrics-preview();
                                                 root.fullscreen-mode = 0;
                                                 root.fullscreen-open = true;
                                             }
@@ -1545,6 +1565,7 @@ export component MainWindow inherits Window {
                                         height: 100%;
                                         mouse-cursor: pointer;
                                         clicked => {
+                                            root.clear-lyrics-preview();
                                             root.ensure-current-lyrics();
                                             root.fullscreen-mode = root.lyrics.length > 0 ? 2 : 1;
                                             root.fullscreen-open = true;
@@ -1628,6 +1649,7 @@ export component MainWindow inherits Window {
                                             hk-ta := TouchArea {
                                                 mouse-cursor: pointer;
                                                 clicked => {
+                                                    root.clear-lyrics-preview();
                                                     root.ensure-current-lyrics();
                                                     root.fullscreen-mode = 2;
                                                     root.fullscreen-open = true;
@@ -1752,8 +1774,12 @@ export component MainWindow inherits Window {
 
                         if root.active-page == 4 : DislikedView {
                             width: 100%; height: 100%;
+                            active-tab <=> root.disliked-tab;
                             disliked-tracks: root.disliked-tracks;
+                            blocked-artists: root.blocked-artists;
                             restore-track(k) => { root.restore-disliked(k); }
+                            unblock-artist(name) => { root.unblock-artist(name); }
+                            open-artist(name, id) => { root.open-artist(name, id); }
                             more-track(t, px, py) => {
                                 root.track-menu-item = t;
                                 root.track-menu-x = px;
@@ -1805,6 +1831,7 @@ export component MainWindow inherits Window {
                             preview-carbon: root.theme-preview-carbon;
                             preview-midnight: root.theme-preview-midnight;
                             local-tracks-count: root.local-tracks-count;
+                            hotkeys-enabled <=> root.hotkeys-enabled;
                             mute-hotkey-label: root.mute-hotkey-label;
                             prev-hotkey-label: root.prev-hotkey-label;
                             next-hotkey-label: root.next-hotkey-label;
@@ -1832,6 +1859,7 @@ export component MainWindow inherits Window {
                             export-playlist => { root.export-playlist(); }
                             toggle-fck-enabled(v) => { root.toggle-fck-enabled(v); }
                             refresh-fck-list => { root.refresh-fck-list(); }
+                            toggle-hotkeys-enabled(v) => { root.toggle-hotkeys-enabled(v); }
                             toggle-record-hotkey(slot) => { root.toggle-record-hotkey(slot); }
                             clear-hotkey(slot) => { root.clear-hotkey(slot); }
                             toggle-ambient-backdrop(v) => { root.toggle-ambient-backdrop(v); }
@@ -1932,6 +1960,7 @@ export component MainWindow inherits Window {
                             bars: root.bar-waveform-bars;
 
                             open-fullscreen => {
+                                root.clear-lyrics-preview();
                                 root.fullscreen-mode = 0;
                                 root.fullscreen-open = true;
                             }
@@ -1945,11 +1974,13 @@ export component MainWindow inherits Window {
                                 root.open-artist(name, id);
                             }
                             open-karaoke => {
+                                root.clear-lyrics-preview();
                                 root.ensure-current-lyrics();
                                 root.fullscreen-mode = 2;
                                 root.fullscreen-open = true;
                             }
                             open-plain-lyrics => {
+                                root.clear-lyrics-preview();
                                 root.ensure-current-lyrics();
                                 root.fullscreen-mode = 1;
                                 root.fullscreen-open = true;
@@ -1971,45 +2002,70 @@ export component MainWindow inherits Window {
                             height: 100%;
                             z: 40;
                             shown: root.fullscreen-open;
-                            track: root.current-track;
-                            backdrop-image: root.backdrop-image;
+                            is-preview: root.fs-is-preview;
+                            track: root.fs-track;
+                            has-backdrop: root.fs-has-backdrop;
+                            backdrop-image: root.fs-backdrop-image;
                             ambient-backdrop: root.ambient-backdrop;
-                            is-playing: root.is-playing;
+                            is-playing: root.fs-is-preview ? false : root.is-playing;
                             is-shuffle: root.is-shuffle;
                             is-repeat: root.is-repeat;
-                            progress: root.progress;
-                            current-time: root.current-time;
-                            waveform-bars: root.waveform-bars;
-                            lyrics: root.lyrics;
-                            active-lyric-index: root.active-lyric-index;
-                            plain-lyrics: root.plain-lyrics;
-                            lyrics-loading: root.lyrics-loading;
-                            lyrics-status: root.lyrics-status;
+                            progress: root.fs-is-preview ? 0.0 : root.progress;
+                            current-time: root.fs-is-preview ? "0:00" : root.current-time;
+                            waveform-bars: root.fs-waveform-bars;
+                            lyrics: root.fs-lyrics;
+                            active-lyric-index: root.fs-active-lyric-index;
+                            plain-lyrics: root.fs-plain-lyrics;
+                            lyrics-loading: root.fs-lyrics-loading;
+                            lyrics-status: root.fs-lyrics-status;
                             mode <=> root.fullscreen-mode;
 
-                            close => { root.fullscreen-open = false; }
-                            ensure-lyrics => { root.ensure-current-lyrics(); }
+                            close => {
+                                root.fullscreen-open = false;
+                                root.clear-lyrics-preview();
+                            }
+                            ensure-lyrics => {
+                                if (!root.fs-is-preview) {
+                                    root.ensure-current-lyrics();
+                                }
+                            }
                             open-album => {
                                 root.fullscreen-open = false;
-                                root.open-album(root.current-track.album-id, root.current-track.album != "" ? root.current-track.album : root.current-track.title, root.current-track.artist);
+                                root.clear-lyrics-preview();
+                                root.open-album(root.fs-track.album-id, root.fs-track.album != "" ? root.fs-track.album : root.fs-track.title, root.fs-track.artist);
                             }
                             open-artist => {
                                 root.fullscreen-open = false;
-                                root.open-artist(root.current-track.artist, root.current-track.artist-id);
+                                root.clear-lyrics-preview();
+                                root.open-artist(root.fs-track.artist, root.fs-track.artist-id);
                             }
                             open-artist-chip(name, id) => {
                                 root.fullscreen-open = false;
+                                root.clear-lyrics-preview();
                                 root.open-artist(name, id);
                             }
                             play-pause => { root.play-pause(); }
-                            prev-track => { root.prev-track(); }
-                            next-track => { root.next-track(); }
-                            toggle-shuffle => { root.toggle-shuffle(); }
-                            toggle-repeat => { root.toggle-repeat(); }
-                            toggle-like => { root.toggle-like-current(); }
-                            dislike => { root.dislike-current(); }
-                            seek(p) => { root.seek(p); }
-                            seek-secs(s) => { root.seek-secs(s); }
+                            play-preview => { root.play-lyrics-preview(); }
+                            prev-track => { if (!root.fs-is-preview) { root.prev-track(); } }
+                            next-track => { if (!root.fs-is-preview) { root.next-track(); } }
+                            toggle-shuffle => { if (!root.fs-is-preview) { root.toggle-shuffle(); } }
+                            toggle-repeat => { if (!root.fs-is-preview) { root.toggle-repeat(); } }
+                            toggle-like => {
+                                if (root.fs-is-preview) {
+                                    root.toggle-like-track(root.fs-track.key);
+                                } else {
+                                    root.toggle-like-current();
+                                }
+                            }
+                            dislike => {
+                                if (root.fs-is-preview) {
+                                    root.dislike-track(root.fs-track.key);
+                                } else {
+                                    root.dislike-current();
+                                }
+                            }
+                            seek(p) => { if (!root.fs-is-preview) { root.seek(p); } }
+                            seek-secs(s) => { if (!root.fs-is-preview) { root.seek-secs(s); } }
                         }
 
                     }
@@ -2045,11 +2101,23 @@ export component MainWindow inherits Window {
                         padding: 12px;
                         spacing: 8px;
 
-                        Text {
-                            text: "Горячие клавиши";
-                            color: Theme.text-primary;
-                            font-size: Theme.text-card;
-                            font-weight: 700;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 8px;
+
+                            Text {
+                                text: "Горячие клавиши";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-card;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+
+                            TogglePill {
+                                label: root.hotkeys-enabled ? "Вкл" : "Выкл";
+                                checked <=> root.hotkeys-enabled;
+                                toggled(v) => { root.toggle-hotkeys-enabled(v); }
+                            }
                         }
 
                         Rectangle { height: 1px; background: Theme.border-subtle; }
@@ -2069,6 +2137,8 @@ export component MainWindow inherits Window {
                                 font-size: Theme.text-caption;
                                 font-weight: 500;
                                 vertical-alignment: center;
+                                opacity: root.hotkeys-enabled ? 1.0 : 0.52;
+                                animate opacity { duration: Theme.dur-hover; easing: ease-out; }
                             }
 
                             HorizontalLayout {
@@ -2077,6 +2147,8 @@ export component MainWindow inherits Window {
                                     height: 26px;
                                     min-width: pop-hk-txt.preferred-width + 20px;
                                     border-radius: 13px;
+                                    opacity: root.hotkeys-enabled ? 1.0 : 0.52;
+                                    animate opacity { duration: Theme.dur-hover; easing: ease-out; }
                                     background: root.recording-hotkey-slot == row.slot
                                         ? Theme.accent-soft
                                         : (pop-hk-ta.has-hover ? Theme.surface-control-hover : Theme.surface-control);
@@ -2107,6 +2179,8 @@ export component MainWindow inherits Window {
                                     width: 26px;
                                     height: 26px;
                                     border-radius: 13px;
+                                    opacity: root.hotkeys-enabled ? 1.0 : 0.52;
+                                    animate opacity { duration: Theme.dur-hover; easing: ease-out; }
                                     background: pop-clr-ta.has-hover ? Theme.surface-control-hover : Theme.surface-control;
                                     border-width: 1px;
                                     border-color: Theme.border-subtle;
@@ -2144,15 +2218,15 @@ export component MainWindow inherits Window {
                 }
                 open-lyrics => {
                     root.track-menu-open = false;
+                    root.open-track-lyrics(root.track-menu-item.key, 1);
                     root.fullscreen-mode = 1;
                     root.fullscreen-open = true;
-                    root.open-track-lyrics(root.track-menu-item.key, 1);
                 }
                 open-karaoke => {
                     root.track-menu-open = false;
+                    root.open-track-lyrics(root.track-menu-item.key, 2);
                     root.fullscreen-mode = 2;
                     root.fullscreen-open = true;
-                    root.open-track-lyrics(root.track-menu-item.key, 2);
                 }
                 toggle-like => {
                     root.track-menu-open = false;
@@ -2219,15 +2293,15 @@ export component MainWindow inherits Window {
                 }
                 open-lyrics => {
                     root.track-info-open = false;
+                    root.open-track-lyrics(root.track-info-item.key, 1);
                     root.fullscreen-mode = 1;
                     root.fullscreen-open = true;
-                    root.open-track-lyrics(root.track-info-item.key, 1);
                 }
                 open-karaoke => {
                     root.track-info-open = false;
+                    root.open-track-lyrics(root.track-info-item.key, 2);
                     root.fullscreen-mode = 2;
                     root.fullscreen-open = true;
-                    root.open-track-lyrics(root.track-info-item.key, 2);
                 }
                 copy-title => {
                     root.copy-track-text(root.track-info-item.artist + " — " + root.track-info-item.title);

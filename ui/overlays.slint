@@ -31,6 +31,7 @@ export component BottomPlayerBar inherits Rectangle {
     callback open-karaoke();
     callback open-plain-lyrics();
     callback play-pause();
+    callback play-preview();
     callback prev-track();
     callback next-track();
     callback toggle-shuffle();
@@ -473,8 +474,10 @@ export component BottomPlayerBar inherits Rectangle {
 
 export component FullscreenOverlay inherits Rectangle {
     in property <TrackItem> track;
+    in property <bool> has-backdrop: true;
     in property <image> backdrop-image;
     in property <bool> ambient-backdrop;
+    in property <bool> is-preview: false;
     in property <bool> is-playing;
     in property <bool> is-shuffle;
     in property <bool> is-repeat;
@@ -495,6 +498,7 @@ export component FullscreenOverlay inherits Rectangle {
     callback open-artist();
     callback open-artist-chip(string, string);
     callback play-pause();
+    callback play-preview();
     callback prev-track();
     callback next-track();
     callback toggle-shuffle();
@@ -510,7 +514,7 @@ export component FullscreenOverlay inherits Rectangle {
     visible: self.opacity > 0.01;
     animate opacity { duration: Theme.dur-overlay; easing: ease-out; }
 
-    if root.ambient-backdrop : Image {
+    if root.ambient-backdrop && root.has-backdrop : Image {
         width: 100%;
         height: 100%;
         source: root.backdrop-image;
@@ -552,7 +556,7 @@ export component FullscreenOverlay inherits Rectangle {
             padding-left: 72px;
             padding-right: 72px;
             Text {
-                text: "Сейчас играет";
+                text: root.is-preview ? "Предпросмотр трека" : "Сейчас играет";
                 color: Theme.text-secondary;
                 font-size: Theme.text-caption;
                 font-weight: 500;
@@ -647,11 +651,11 @@ export component FullscreenOverlay inherits Rectangle {
             alignment: center;
             WaveformScrubber {
                 width: min(440px, max(280px, parent.width * 0.42));
-                progress: root.progress;
-                current-time: root.current-time;
+                progress: root.is-preview ? 0.0 : root.progress;
+                current-time: root.is-preview ? "0:00" : root.current-time;
                 total-time: root.track.duration;
                 bars: root.waveform-bars;
-                seek(p) => { root.seek(p); }
+                seek(p) => { if (!root.is-preview) { root.seek(p); } }
             }
         }
 
@@ -666,7 +670,9 @@ export component FullscreenOverlay inherits Rectangle {
                 icon: Icons.mic; icon-size: 16px;
                 tooltip: "Караоке";
                 clicked => {
-                    root.ensure-lyrics();
+                    if (!root.is-preview) {
+                        root.ensure-lyrics();
+                    }
                     root.mode = 2;
                 }
             }
@@ -687,18 +693,20 @@ export component FullscreenOverlay inherits Rectangle {
                 y: (parent.height - self.height) / 2;
                 width: 36px; height: 36px;
                 circular: true;
+                opacity: root.is-preview ? 0.35 : 1.0;
                 icon: Icons.shuffle; icon-size: 16px;
-                active: root.is-shuffle; active-color: Theme.accent-hover;
+                active: !root.is-preview && root.is-shuffle; active-color: Theme.accent-hover;
                 tooltip: "Перемешать";
-                clicked => { root.toggle-shuffle(); }
+                clicked => { if (!root.is-preview) { root.toggle-shuffle(); } }
             }
             IconButton {
                 y: (parent.height - self.height) / 2;
                 width: 40px; height: 40px;
                 circular: true;
+                opacity: root.is-preview ? 0.35 : 1.0;
                 icon: Icons.prev-fill; icon-size: 18px; filled: true;
                 tooltip: "Предыдущий трек (←)";
-                clicked => { root.prev-track(); }
+                clicked => { if (!root.is-preview) { root.prev-track(); } }
             }
             Rectangle {
                 width: 60px; height: 60px;
@@ -718,33 +726,41 @@ export component FullscreenOverlay inherits Rectangle {
                     animate height { duration: Theme.dur-press; easing: ease-out; }
 
                     VecIcon {
-                        x: (parent.width - self.width) / 2 + (root.is-playing ? 0px : 2px);
+                        x: (parent.width - self.width) / 2 + (!root.is-preview && root.is-playing ? 0px : 2px);
                         y: (parent.height - self.height) / 2;
-                        commands: root.is-playing ? Icons.pause-fill : Icons.play-fill;
+                        commands: !root.is-preview && root.is-playing ? Icons.pause-fill : Icons.play-fill;
                         icon-size: 23px; stroke-w: 0px; fill-color: #ffffff;
                     }
                 }
                 fp-ta := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => { root.play-pause(); }
+                    clicked => {
+                        if (root.is-preview) {
+                            root.play-preview();
+                        } else {
+                            root.play-pause();
+                        }
+                    }
                 }
             }
             IconButton {
                 y: (parent.height - self.height) / 2;
                 width: 40px; height: 40px;
                 circular: true;
+                opacity: root.is-preview ? 0.35 : 1.0;
                 icon: Icons.next-fill; icon-size: 18px; filled: true;
                 tooltip: "Следующий трек (→)";
-                clicked => { root.next-track(); }
+                clicked => { if (!root.is-preview) { root.next-track(); } }
             }
             IconButton {
                 y: (parent.height - self.height) / 2;
                 width: 36px; height: 36px;
                 circular: true;
+                opacity: root.is-preview ? 0.35 : 1.0;
                 icon: Icons.repeat; icon-size: 16px;
-                active: root.is-repeat; active-color: Theme.accent-hover;
+                active: !root.is-preview && root.is-repeat; active-color: Theme.accent-hover;
                 tooltip: "Повтор трека";
-                clicked => { root.toggle-repeat(); }
+                clicked => { if (!root.is-preview) { root.toggle-repeat(); } }
             }
             IconButton {
                 y: (parent.height - self.height) / 2;
@@ -765,7 +781,9 @@ export component FullscreenOverlay inherits Rectangle {
                 icon: Icons.lyrics; icon-size: 16px;
                 tooltip: "Текст песни";
                 clicked => {
-                    root.ensure-lyrics();
+                    if (!root.is-preview) {
+                        root.ensure-lyrics();
+                    }
                     root.mode = 1;
                 }
             }
@@ -787,6 +805,11 @@ export component FullscreenOverlay inherits Rectangle {
 
         function jump-to-progress() {
             if (!self.is-open || self.is-loading || self.line-count <= 0) {
+                return;
+            }
+            if (root.is-preview) {
+                self.content-y = 0px;
+                self.pending-jump = false;
                 return;
             }
             if (self.vis-h < 80px || self.cont-h < 80px) {
@@ -978,11 +1001,11 @@ export component FullscreenOverlay inherits Rectangle {
                 alignment: center;
                 WaveformScrubber {
                     width: 320px;
-                    progress: root.progress;
-                    current-time: root.current-time;
+                    progress: root.is-preview ? 0.0 : root.progress;
+                    current-time: root.is-preview ? "0:00" : root.current-time;
                     total-time: root.track.duration;
                     bars: root.waveform-bars;
-                    seek(p) => { root.seek(p); }
+                    seek(p) => { if (!root.is-preview) { root.seek(p); } }
                 }
             }
 
@@ -1010,8 +1033,9 @@ export component FullscreenOverlay inherits Rectangle {
                 IconButton {
                     y: (parent.height - self.height) / 2;
                     width: 34px; height: 34px; circular: true;
+                    opacity: root.is-preview ? 0.35 : 1.0;
                     icon: Icons.prev-fill; icon-size: 15px; filled: true;
-                    clicked => { root.prev-track(); }
+                    clicked => { if (!root.is-preview) { root.prev-track(); } }
                 }
                 Rectangle {
                     width: 48px; height: 48px;
@@ -1021,21 +1045,28 @@ export component FullscreenOverlay inherits Rectangle {
                     animate background { duration: Theme.dur-hover; easing: ease-out; }
 
                     VecIcon {
-                        x: (parent.width - self.width) / 2 + (root.is-playing ? 0px : 1.5px);
+                        x: (parent.width - self.width) / 2 + (!root.is-preview && root.is-playing ? 0px : 1.5px);
                         y: (parent.height - self.height) / 2;
-                        commands: root.is-playing ? Icons.pause-fill : Icons.play-fill;
+                        commands: !root.is-preview && root.is-playing ? Icons.pause-fill : Icons.play-fill;
                         icon-size: 19px; stroke-w: 0px; fill-color: #ffffff;
                     }
                     kp-ta := TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.play-pause(); }
+                        clicked => {
+                            if (root.is-preview) {
+                                root.play-preview();
+                            } else {
+                                root.play-pause();
+                            }
+                        }
                     }
                 }
                 IconButton {
                     y: (parent.height - self.height) / 2;
                     width: 34px; height: 34px; circular: true;
+                    opacity: root.is-preview ? 0.35 : 1.0;
                     icon: Icons.next-fill; icon-size: 15px; filled: true;
-                    clicked => { root.next-track(); }
+                    clicked => { if (!root.is-preview) { root.next-track(); } }
                 }
                 IconButton {
                     y: (parent.height - self.height) / 2;
@@ -1071,6 +1102,11 @@ export component FullscreenOverlay inherits Rectangle {
 
             function jump-to-active() {
                 if (!self.is-open || self.is-loading || self.line-count <= 0) {
+                    return;
+                }
+                if (root.is-preview) {
+                    self.content-y = 0px;
+                    self.pending-jump = false;
                     return;
                 }
                 if (self.vis-h < 80px || self.cont-h < 80px) {
@@ -1171,7 +1207,7 @@ export component FullscreenOverlay inherits Rectangle {
                 for line in root.lyrics : line-row := Rectangle {
                     height: 44px;
                     border-radius: 10px;
-                    background: line-ta.has-hover ? #ffffff0a : transparent;
+                    background: !root.is-preview && line-ta.has-hover ? #ffffff0a : transparent;
                     animate background { duration: Theme.dur-hover; easing: ease-out; }
 
                     base-txt := Text {
@@ -1181,17 +1217,19 @@ export component FullscreenOverlay inherits Rectangle {
                         height: 100%;
                         text: line.text;
                         font-family: Theme.font-sans;
-                        font-size: line.state == 0 ? 27px : (line.state == -1 || line.state == 1 ? 23px : 21px);
-                        font-weight: 700;
+                        font-size: root.is-preview ? 21px : (line.state == 0 ? 27px : (line.state == -1 || line.state == 1 ? 23px : 21px));
+                        font-weight: root.is-preview ? 600 : 700;
                         vertical-alignment: center;
                         overflow: elide;
-                        color: line.state < 0
-                            ? #ffffff96
-                            : (line.state == 0 ? #ffffff42 : (line.state == 1 ? #ffffff48 : #ffffff2c));
+                        color: root.is-preview
+                            ? Theme.text-primary
+                            : (line.state < 0
+                                ? #ffffff96
+                                : (line.state == 0 ? #ffffff42 : (line.state == 1 ? #ffffff48 : #ffffff2c)));
                         animate color { duration: Theme.dur-lyric; easing: ease-out; }
                     }
 
-                    if line.state == 0 : Rectangle {
+                    if !root.is-preview && line.state == 0 : Rectangle {
                         x: 10px;
                         y: 0px;
                         height: 100%;
@@ -1216,6 +1254,7 @@ export component FullscreenOverlay inherits Rectangle {
                     }
 
                     line-ta := TouchArea {
+                        enabled: !root.is-preview;
                         mouse-cursor: pointer;
                         clicked => {
                             root.seek-secs(line.time-secs);
@@ -1860,7 +1899,7 @@ export component AuthGate inherits Rectangle {
     in property <bool> checking: false;
     in property <string> error-text: "";
     in property <bool> allow-offline: false;
-    in property <string> version-label: "v2.6.3";
+    in property <string> version-label: "v2.7.1";
 
     callback submit(string);
     callback retry();

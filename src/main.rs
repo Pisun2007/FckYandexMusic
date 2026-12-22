@@ -32,8 +32,8 @@ use catalog::{fetch_album_page, fetch_artist_page, AlbumPageData, ArtistPageData
 use db::Database;
 use hotkeys::{
     app_data_dir, load_bg_theme, load_cache_enabled, load_cache_limit_gb, load_fck_enabled,
-    load_saved_hotkey, load_yandex_token, sanitize_token, save_hotkey, save_setting,
-    spec_from_slint_key, win_modifiers_held, GlobalHotkeyManager, HotkeyAction,
+    load_hotkeys_enabled, load_saved_hotkey, load_yandex_token, sanitize_token, save_hotkey,
+    save_setting, spec_from_slint_key, win_modifiers_held, GlobalHotkeyManager, HotkeyAction,
     HotkeyRecordEvent, HotkeyRecorder,
 };
 use local::{default_music_folder, ensure_default_music_folder, read_local_lyrics, scan_local_folders};
@@ -931,6 +931,12 @@ struct AppState {
     home_lyrics_model: Rc<VecModel<LyricLine>>,
     lyrics_loading: bool,
     lyrics_status: String,
+    preview_lyrics_track_key: Option<String>,
+    preview_lyrics: LyricsPayload,
+    preview_lyrics_model: Rc<VecModel<LyricLine>>,
+    preview_lyrics_loading: bool,
+    preview_lyrics_status: String,
+    preview_lyrics_gen: Arc<AtomicU64>,
     active_stream_buf: Option<Arc<StreamBuffer>>,
     prefetched_key: Option<String>,
     search_gen: Arc<AtomicU64>,
@@ -1392,6 +1398,15 @@ impl AppState {
         liked
     }
 
+    fn clear_lyrics_preview_state(&mut self) {
+        self.preview_lyrics_track_key = None;
+        self.preview_lyrics = LyricsPayload::default();
+        self.preview_lyrics_loading = false;
+        self.preview_lyrics_status.clear();
+        self.preview_lyrics_gen.fetch_add(1, Ordering::SeqCst);
+        update_lyric_vec_model(&self.preview_lyrics_model, Vec::new());
+    }
+
     fn sync_lyrics_models(&self, ui: &MainWindow, update_plain: bool) {
         let now_ms = self.audio.position_ms().saturating_add(60);
         let mut out_active_idx = 0i32;
@@ -1446,6 +1461,9 @@ impl AppState {
         update_lyric_vec_model(&self.lyrics_model, synced);
         update_lyric_vec_model(&self.home_lyrics_model, home_synced);
         ui.set_active_lyric_index(out_active_idx);
+        if self.preview_lyrics_track_key.is_none() {
+            ui.set_fs_active_lyric_index(out_active_idx);
+        }
 
         if update_plain {
             let plain: Vec<SharedString> = self
@@ -1454,7 +1472,38 @@ impl AppState {
                 .iter()
                 .map(|s| SharedString::from(s.as_str()))
                 .collect();
-            ui.set_plain_lyrics(ModelRc::new(VecModel::from(plain)));
+            let plain_model = ModelRc::new(VecModel::from(plain));
+            ui.set_plain_lyrics(plain_model.clone());
+            if self.preview_lyrics_track_key.is_some() {
+                let pv_lines: Vec<LyricLine> = if self.preview_lyrics.has_synced {
+                    self.preview_lyrics
+                        .lines
+                        .iter()
+                        .map(|e| LyricLine {
+                            time_secs: (e.start_ms / 1000) as i32,
+                            time_label: SharedString::from(format_time((e.start_ms / 1000) as i32)),
+                            text: SharedString::from(e.text.as_str()),
+                            state: -1,
+                            fill: 0.0,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                update_lyric_vec_model(&self.preview_lyrics_model, pv_lines);
+                ui.set_fs_lyrics(ModelRc::from(self.preview_lyrics_model.clone()));
+                ui.set_fs_active_lyric_index(0);
+                let pv_plain: Vec<SharedString> = self
+                    .preview_lyrics
+                    .plain_lines
+                    .iter()
+                    .map(|s| SharedString::from(s.as_str()))
+                    .collect();
+                ui.set_fs_plain_lyrics(ModelRc::new(VecModel::from(pv_plain)));
+            } else {
+                ui.set_fs_lyrics(ModelRc::from(self.lyrics_model.clone()));
+                ui.set_fs_plain_lyrics(plain_model);
+            }
         }
     }
 
@@ -1647,6 +1696,13 @@ impl AppState {
             .collect();
         disliked_items.sort_by(|a, b| a.title.cmp(&b.title));
         ui.set_disliked_tracks(ModelRc::new(VecModel::from(disliked_items)));
+        let blocked_items: Vec<SharedString> = self
+            .db
+            .blocked_artists_list()
+            .into_iter()
+            .map(SharedString::from)
+            .collect();
+        ui.set_blocked_artists(ModelRc::new(VecModel::from(blocked_items)));
 
         let search_all: Vec<&Track> = self
             .search_result_keys
@@ -1708,6 +1764,42 @@ impl AppState {
         ui.set_local_has_more(total_local > self.local_limit);
 
         self.sync_lyrics_models(ui, true);
+        if let Some(pt) = self
+            .preview_lyrics_track_key
+            .as_deref()
+            .and_then(|pk| self.tracks.get(pk))
+        {
+            ui.set_fs_is_preview(true);
+            ui.set_fs_track(self.to_item(pt));
+            let (_disp, cover_spoofed) = self.sources.display_track(pt);
+            let bd_key = if cover_spoofed {
+                format!("fck_{}", pt.key)
+            } else {
+                pt.key.clone()
+            };
+            if let Some((_, bd, _)) = self.images.get(&bd_key).or_else(|| self.images.get(&pt.key)) {
+                ui.set_fs_has_backdrop(true);
+                ui.set_fs_backdrop_image(bd.clone());
+            } else {
+                ui.set_fs_has_backdrop(false);
+            }
+            let pwf = if pt.waveform_48.is_empty() {
+                preview_waveform(&pt.key, 48)
+            } else {
+                resample_waveform(&pt.waveform_48, 48)
+            };
+            ui.set_fs_waveform_bars(ModelRc::new(VecModel::from(pwf)));
+            ui.set_fs_lyrics_loading(self.preview_lyrics_loading);
+            ui.set_fs_lyrics_status(SharedString::from(self.preview_lyrics_status.as_str()));
+        } else {
+            ui.set_fs_is_preview(false);
+            ui.set_fs_track(ui.get_current_track());
+            ui.set_fs_has_backdrop(ui.get_has_backdrop());
+            ui.set_fs_backdrop_image(ui.get_backdrop_image());
+            ui.set_fs_waveform_bars(ui.get_waveform_bars());
+            ui.set_fs_lyrics_loading(self.lyrics_loading);
+            ui.set_fs_lyrics_status(SharedString::from(self.lyrics_status.as_str()));
+        }
 
         ui.set_artist_view_name(SharedString::from(self.artist_page.name.as_str()));
         ui.set_artist_view_genre(SharedString::from(self.artist_page.genre.as_str()));
@@ -1859,6 +1951,7 @@ impl AppState {
             .current_key
             .iter()
             .cloned()
+            .chain(self.preview_lyrics_track_key.iter().cloned())
             .chain(queue_keys)
             .chain(self.wave_keys.iter().take(20).cloned())
             .chain(self.search_result_keys.iter().take(36).cloned())
@@ -2227,6 +2320,7 @@ thread_local! {
     static WAVE_RESULTS: RefCell<Vec<(u64, Result<Vec<Track>, String>)>> = RefCell::new(Vec::new());
     static SEARCH_RESULTS: RefCell<Vec<(u64, String, Result<Vec<Track>, String>)>> = RefCell::new(Vec::new());
     static LYRICS_RESULTS: RefCell<Vec<(u64, String, Result<Option<LyricsPayload>, String>)>> = RefCell::new(Vec::new());
+    static PREVIEW_LYRICS_RESULTS: RefCell<Vec<(u64, String, Result<Option<LyricsPayload>, String>)>> = RefCell::new(Vec::new());
     static LOCAL_SCAN_RESULTS: RefCell<Option<Vec<Track>>> = RefCell::new(None);
     static ARTIST_RESULTS: RefCell<Vec<(u64, Result<ArtistPageData, String>)>> = RefCell::new(Vec::new());
     static ALBUM_RESULTS: RefCell<Vec<(u64, Result<AlbumPageData, String>)>> = RefCell::new(Vec::new());
@@ -2359,6 +2453,9 @@ fn start_playing_track(
 
         if prev_info.as_ref().map(|(pk, _, _, _)| pk.as_str()) != Some(tr.key.as_str()) {
             s.audio.clear_pending_seek();
+        }
+        if s.preview_lyrics_track_key.as_deref() == Some(tr.key.as_str()) {
+            s.clear_lyrics_preview_state();
         }
         s.current_key = Some(tr.key.clone());
         s.is_playing = true;
@@ -2743,6 +2840,63 @@ fn trigger_lyrics_fetch(st: &Rc<RefCell<AppState>>, _ui: &MainWindow, track: &Tr
     });
 }
 
+fn trigger_preview_lyrics_fetch(st: &Rc<RefCell<AppState>>, _ui: &MainWindow, track: &Track) {
+    let (disp, _) = {
+        let s = st.borrow();
+        s.sources.display_track(track)
+    };
+    let pair = canonical_pair_key(&disp.title, &disp.artist);
+    {
+        let mut s = st.borrow_mut();
+        if s.preview_lyrics_track_key.as_deref() == Some(track.key.as_str())
+            && (s.preview_lyrics_loading
+                || s.preview_lyrics.has_synced
+                || !s.preview_lyrics.plain_lines.is_empty())
+        {
+            return;
+        }
+        s.preview_lyrics_track_key = Some(track.key.clone());
+        if let Some(lp) = track.local_path.as_deref().map(PathBuf::from).filter(|p| p.exists()) {
+            if let Some(local_lyr) = read_local_lyrics(&lp, disp.duration_secs) {
+                s.preview_lyrics = local_lyr;
+                s.preview_lyrics_loading = false;
+                s.preview_lyrics_status.clear();
+                return;
+            }
+        }
+        if let Some(cached) = s.db.get_cached_lyrics(&pair) {
+            let has_synced = cached.has_synced;
+            s.preview_lyrics = cached;
+            s.preview_lyrics_loading = false;
+            s.preview_lyrics_status.clear();
+            if has_synced {
+                return;
+            }
+        } else {
+            s.preview_lyrics = LyricsPayload::default();
+            s.preview_lyrics_loading = true;
+            s.preview_lyrics_status.clear();
+        }
+    }
+
+    let req_gen = st.borrow().preview_lyrics_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let http = st.borrow().sources.http().clone();
+    let title = disp.title;
+    let artist = disp.artist;
+    let dur = disp.duration_secs;
+    let key = track.key.clone();
+    let rt = Arc::clone(&st.borrow().rt);
+
+    rt.spawn(async move {
+        let res = fetch_lyrics(&http, &title, &artist, dur).await;
+        let _ = slint::invoke_from_event_loop(move || {
+            PREVIEW_LYRICS_RESULTS.with(|lr| {
+                lr.borrow_mut().push((req_gen, key, res));
+            });
+        });
+    });
+}
+
 fn trigger_wave_fetch(st: &Rc<RefCell<AppState>>, ui: &MainWindow, play_on_ready: bool, is_refill: bool) {
     let (req_gen, cat_id, genre, page, seed, liked_artist_ids, liked_genres, blocked_artists, exclude_keys, client, rt) = {
         let mut s = st.borrow_mut();
@@ -2980,6 +3134,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let saved_mute_hk = load_saved_hotkey("mute");
     let saved_prev_hk = load_saved_hotkey("prev");
     let saved_next_hk = load_saved_hotkey("next");
+    let saved_hotkeys_enabled = load_hotkeys_enabled();
+    ui.set_hotkeys_enabled(saved_hotkeys_enabled);
     ui.set_mute_hotkey_label(SharedString::from(
         saved_mute_hk.as_ref().map(|h| h.label.as_str()).unwrap_or("Не задано"),
     ));
@@ -3041,6 +3197,12 @@ fn main() -> Result<(), slint::PlatformError> {
         home_lyrics_model: Rc::new(VecModel::default()),
         lyrics_loading: false,
         lyrics_status: String::new(),
+        preview_lyrics_track_key: None,
+        preview_lyrics: LyricsPayload::default(),
+        preview_lyrics_model: Rc::new(VecModel::default()),
+        preview_lyrics_loading: false,
+        preview_lyrics_status: String::new(),
+        preview_lyrics_gen: Arc::new(AtomicU64::new(0)),
         active_stream_buf: None,
         prefetched_key: None,
         search_gen: Arc::new(AtomicU64::new(0)),
@@ -3118,6 +3280,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_wave_categories_row1(ModelRc::new(VecModel::from(wave_row1)));
     ui.set_wave_categories_row2(ModelRc::new(VecModel::from(wave_row2)));
     ui.set_lyrics(ModelRc::from(state.borrow().lyrics_model.clone()));
+    ui.set_fs_lyrics(ModelRc::from(state.borrow().lyrics_model.clone()));
     ui.set_home_lyrics(ModelRc::from(state.borrow().home_lyrics_model.clone()));
     ui.global::<Theme>().set_reduced_motion(saved_reduced);
 
@@ -3159,6 +3322,7 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         },
     ));
+    hotkey_mgr.set_enabled(saved_hotkeys_enabled);
 
     let tray_popup = TrayPopupWindow::new()?;
     let tray_open_flag = Rc::new(RefCell::new(false));
@@ -3813,6 +3977,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 let latest = st.borrow().lyrics_gen.load(Ordering::SeqCst);
                 if req_gen == latest {
                     let mut s = st.borrow_mut();
+                    if s.lyrics_track_key.as_deref() != Some(track_key.as_str()) {
+                        continue;
+                    }
                     s.lyrics_loading = false;
                     match res {
                         Ok(Some(payload)) => {
@@ -3839,6 +4006,54 @@ fn main() -> Result<(), slint::PlatformError> {
                             if !s.current_lyrics.has_synced && s.current_lyrics.plain_lines.is_empty() {
                                 s.current_lyrics = LyricsPayload::default();
                                 s.lyrics_status = format!("Не удалось загрузить текст: {}", e);
+                            }
+                        }
+                    }
+                    dirty = true;
+                }
+            }
+
+            let preview_lyrics_msgs: Vec<(u64, String, Result<Option<LyricsPayload>, String>)> =
+                PREVIEW_LYRICS_RESULTS.with(|lr| lr.borrow_mut().drain(..).collect());
+            for (req_gen, track_key, res) in preview_lyrics_msgs {
+                let latest = st.borrow().preview_lyrics_gen.load(Ordering::SeqCst);
+                if req_gen == latest {
+                    let mut s = st.borrow_mut();
+                    if s.preview_lyrics_track_key.as_deref() != Some(track_key.as_str()) {
+                        continue;
+                    }
+                    s.preview_lyrics_loading = false;
+                    match res {
+                        Ok(Some(payload)) => {
+                            let should_apply = payload.has_synced
+                                || (!s.preview_lyrics.has_synced
+                                    && s.preview_lyrics.plain_lines.is_empty());
+                            if should_apply {
+                                if let Some(t) = s.tracks.get(&track_key).cloned() {
+                                    let (disp, _) = s.sources.display_track(&t);
+                                    let pk = canonical_pair_key(&disp.title, &disp.artist);
+                                    s.db.save_cached_lyrics(&pk, &payload);
+                                }
+                                s.preview_lyrics = payload;
+                                s.preview_lyrics_status.clear();
+                            }
+                        }
+                        Ok(None) => {
+                            if !s.preview_lyrics.has_synced
+                                && s.preview_lyrics.plain_lines.is_empty()
+                            {
+                                s.preview_lyrics = LyricsPayload::default();
+                                s.preview_lyrics_status =
+                                    "Текст для этого трека не найден".to_string();
+                            }
+                        }
+                        Err(e) => {
+                            if !s.preview_lyrics.has_synced
+                                && s.preview_lyrics.plain_lines.is_empty()
+                            {
+                                s.preview_lyrics = LyricsPayload::default();
+                                s.preview_lyrics_status =
+                                    format!("Не удалось загрузить текст: {}", e);
                             }
                         }
                     }
@@ -4361,6 +4576,9 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             let s = st.borrow();
             if s.window_hidden || !s.window_focused || !s.is_playing {
+                return;
+            }
+            if !in_home_karaoke && s.preview_lyrics_track_key.is_some() {
                 return;
             }
             if let Some(cur) = s.current_track() {
@@ -4911,7 +5129,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_open_track_lyrics(move |key, _mode| {
             let Some(w) = ui_w.upgrade() else { return };
             let k = key.to_string();
-            let ensure_track = {
+            let (ensure_track, is_current) = {
                 let mut s = st.borrow_mut();
                 if !s.tracks.contains_key(&k) {
                     let cat = s
@@ -4926,11 +5144,57 @@ fn main() -> Result<(), slint::PlatformError> {
                         s.tracks.insert(k.clone(), c);
                     }
                 }
-                s.tracks.get(&k).cloned()
+                let is_cur = s.current_key.as_deref() == Some(k.as_str());
+                (s.tracks.get(&k).cloned(), is_cur)
             };
             if let Some(tr) = ensure_track {
-                trigger_lyrics_fetch(&st, &w, &tr);
+                if is_current {
+                    st.borrow_mut().clear_lyrics_preview_state();
+                    trigger_lyrics_fetch(&st, &w, &tr);
+                } else {
+                    trigger_preview_lyrics_fetch(&st, &w, &tr);
+                    st.borrow_mut().ensure_covers_loaded(w.as_weak(), &st);
+                }
                 st.borrow().refresh_ui(&w);
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let ui_w = ui.as_weak();
+        ui.on_clear_lyrics_preview(move || {
+            let had_preview = {
+                let mut s = st.borrow_mut();
+                if s.preview_lyrics_track_key.is_some() {
+                    s.clear_lyrics_preview_state();
+                    true
+                } else {
+                    false
+                }
+            };
+            if had_preview {
+                if let Some(w) = ui_w.upgrade() {
+                    st.borrow().refresh_ui(&w);
+                }
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let ui_w = ui.as_weak();
+        let tt = Rc::clone(&toast_timer);
+        ui.on_play_lyrics_preview(move || {
+            let Some(w) = ui_w.upgrade() else { return };
+            let target = {
+                let mut s = st.borrow_mut();
+                let pk = s.preview_lyrics_track_key.clone();
+                if pk.is_some() {
+                    s.clear_lyrics_preview_state();
+                }
+                pk
+            };
+            if let Some(k) = target {
+                start_playing_track(&st, &w, &tt, k, false, false);
             }
         });
     }
@@ -4971,6 +5235,32 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(w) = ui_w.upgrade() {
                 st.borrow().refresh_ui(&w);
                 show_toast(&w, &tt, &format!("«{}» возвращён в волну", title), false);
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let ui_w = ui.as_weak();
+        let tt = Rc::clone(&toast_timer);
+        ui.on_unblock_artist(move |artist_name| {
+            let name = artist_name.trim().to_string();
+            if name.is_empty() {
+                return;
+            }
+            {
+                let mut s = st.borrow_mut();
+                let _ = s.db.unblock_artist(&name);
+                if s.last_blocked_artist
+                    .as_ref()
+                    .map(|(n, _)| n.eq_ignore_ascii_case(&name))
+                    .unwrap_or(false)
+                {
+                    s.last_blocked_artist = None;
+                }
+            }
+            if let Some(w) = ui_w.upgrade() {
+                st.borrow().refresh_ui(&w);
+                show_toast(&w, &tt, &format!("«{}» снова в рекомендациях", name), false);
             }
         });
     }
@@ -5664,7 +5954,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             let payload = serde_json::json!({
                 "app": "FckYandex",
-                "version": "2.6.3",
+                "version": "2.7.1",
                 "count": snapshot.len(),
                 "tracks": snapshot,
             });
@@ -6015,7 +6305,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_w = ui.as_weak();
         ui.on_ensure_current_lyrics(move || {
             let (cur, already_checked) = {
-                let s = st.borrow();
+                let mut s = st.borrow_mut();
+                if s.preview_lyrics_track_key.is_some() {
+                    s.clear_lyrics_preview_state();
+                }
                 let tr = s.current_track().cloned();
                 let done = tr
                     .as_ref()
@@ -6203,6 +6496,28 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             });
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let hk = Rc::clone(&hotkey_mgr);
+        let tt = Rc::clone(&toast_timer);
+        ui.on_toggle_hotkeys_enabled(move |on| {
+            hk.set_enabled(on);
+            save_setting("hotkeys_enabled", if on { "true" } else { "false" });
+            if let Some(w) = ui_w.upgrade() {
+                w.set_hotkeys_enabled(on);
+                show_toast(
+                    &w,
+                    &tt,
+                    if on {
+                        "Горячие клавиши включены"
+                    } else {
+                        "Горячие клавиши выключены"
+                    },
+                    false,
+                );
+            }
         });
     }
     {
