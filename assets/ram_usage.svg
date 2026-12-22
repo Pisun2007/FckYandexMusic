@@ -47,8 +47,8 @@
     <rect x="0" y="0" width="530" height="190" rx="18" fill="url(#cardRed)" stroke="#882841" stroke-width="1.6"/>
     <circle cx="30" cy="36" r="5" fill="#f43f5e"/>
     <text x="46" y="41" fill="#e4e4e7" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700" letter-spacing="0.6">ВНЕ ТРЕЯ · ОТКРЫТОЕ ОКНО</text>
-    <text x="26" y="114" fill="#f7f6fa" font-family="Segoe UI, Arial, sans-serif" font-size="60" font-weight="800">121,2</text>
-    <text x="192" y="114" fill="#a1a1aa" font-family="Segoe UI, Arial, sans-serif" font-size="24" font-weight="700">МБ</text>
+    <text x="26" y="114" fill="#f7f6fa" font-family="Segoe UI, Arial, sans-serif" font-size="60" font-weight="800">109,0</text>
+    <text x="200" y="114" fill="#a1a1aa" font-family="Segoe UI, Arial, sans-serif" font-size="24" font-weight="700">МБ</text>
     <text x="26" y="144" fill="#a1a1aa" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="500">0% ЦП · интерфейс и плеер</text>
     <rect x="26" y="160" width="478" height="10" rx="5" fill="#2a1d24"/>
     <rect x="26" y="160" width="478" height="10" rx="5" fill="url(#barRed)"/>
@@ -64,7 +64,7 @@
     <circle cx="30" cy="36" r="5" fill="#22c55e"/>
     <text x="46" y="41" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700" letter-spacing="0.6">СВЁРНУТО В ТРЕЙ</text>
     <rect x="380" y="20" width="124" height="30" rx="15" fill="#123a29" stroke="#22c55e" stroke-opacity="0.55" stroke-width="1.2"/>
-    <text x="442" y="40" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">−98% · ×42</text>
+    <text x="442" y="40" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">−97% · ×38</text>
     <text x="26" y="114" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="60" font-weight="800">2,9</text>
     <text x="128" y="114" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="24" font-weight="700">МБ</text>
     <text x="26" y="144" fill="#9ca3af" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="500">0% ЦП · в фоне</text>
@@ -91,7 +91,7 @@
     <rect x="748" y="57" width="94" height="34" rx="9" fill="#171920" stroke="#2b2e38" stroke-width="1"/>
     <text x="795" y="79" text-anchor="middle" fill="#f4f4f5" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">0%</text>
     <rect x="875" y="57" width="200" height="34" rx="9" fill="#2c1520" stroke="#882841" stroke-width="1.2"/>
-    <text x="975" y="79" text-anchor="middle" fill="#fda4af" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">121,2 МБ</text>
+    <text x="975" y="79" text-anchor="middle" fill="#fda4af" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">109,0 МБ</text>
 
     <line x1="20" y1="100" x2="1088" y2="100" stroke="#1e2128" stroke-width="1"/>
 
