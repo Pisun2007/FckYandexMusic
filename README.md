@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/badge/release-v2.7.2-f43f5e?style=flat-square)](https://github.com/Pisun2007/FckYandexMusic/releases)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0ea5e9?style=flat-square)](#установка)
 [![License](https://img.shields.io/badge/license-MIT-8b5cf6?style=flat-square)](LICENSE)
-[![VirusTotal](https://img.shields.io/badge/VirusTotal-scan-394EFF?style=flat-square&logo=virustotal&logoColor=white)](https://www.virustotal.com/gui/file-analysis/NmY3NmE3ZWYzMDE2YTkzM2JhYjZiNTdiYzEwOTkxYTg6MTc5Nzg5OTk3MQ==)
+[![VirusTotal](https://img.shields.io/badge/VirusTotal-scan-394EFF?style=flat-square&logo=virustotal&logoColor=white)](https://www.virustotal.com/gui/file-analysis/NjY4YTMyZmE2MDdiMTkzYzZkZmFlODk3ZDliNjY5ZTM6MTc5NzkwMTI5Ng==)
 
 [Скачать](https://github.com/Pisun2007/FckYandexMusic/releases) · [Установка](#установка) · [Лицензия](LICENSE)
 
@@ -69,7 +69,7 @@
 
 ## Установка
 
-1. Скачайте **`FckYandexSetup.exe`** со страницы [Releases](https://github.com/Pisun2007/FckYandexMusic/releases) ([VirusTotal](https://www.virustotal.com/gui/file-analysis/NmY3NmE3ZWYzMDE2YTkzM2JhYjZiNTdiYzEwOTkxYTg6MTc5Nzg5OTk3MQ==)).
+1. Скачайте **`FckYandexSetup.exe`** со страницы [Releases](https://github.com/Pisun2007/FckYandexMusic/releases) ([VirusTotal](https://www.virustotal.com/gui/file-analysis/NjY4YTMyZmE2MDdiMTkzYzZkZmFlODk3ZDliNjY5ZTM6MTc5NzkwMTI5Ng==)).
 2. При первом запуске вставьте свой OAuth-токен Яндекс Музыки (внутри приложения вложена инструкция).
 
 ## Сборка и лицензия
