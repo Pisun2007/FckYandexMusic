@@ -1474,7 +1474,9 @@ impl AppState {
                 .collect();
             let plain_model = ModelRc::new(VecModel::from(plain));
             ui.set_plain_lyrics(plain_model.clone());
-            if self.preview_lyrics_track_key.is_some() {
+            let want_pv = self.preview_lyrics_track_key.is_some();
+            let was_pv = ui.get_fs_is_preview();
+            if want_pv {
                 let pv_lines: Vec<LyricLine> = if self.preview_lyrics.has_synced {
                     self.preview_lyrics
                         .lines
@@ -1491,7 +1493,9 @@ impl AppState {
                     Vec::new()
                 };
                 update_lyric_vec_model(&self.preview_lyrics_model, pv_lines);
-                ui.set_fs_lyrics(ModelRc::from(self.preview_lyrics_model.clone()));
+                if !was_pv {
+                    ui.set_fs_lyrics(ModelRc::from(self.preview_lyrics_model.clone()));
+                }
                 ui.set_fs_active_lyric_index(0);
                 let pv_plain: Vec<SharedString> = self
                     .preview_lyrics
@@ -1501,7 +1505,9 @@ impl AppState {
                     .collect();
                 ui.set_fs_plain_lyrics(ModelRc::new(VecModel::from(pv_plain)));
             } else {
-                ui.set_fs_lyrics(ModelRc::from(self.lyrics_model.clone()));
+                if was_pv {
+                    ui.set_fs_lyrics(ModelRc::from(self.lyrics_model.clone()));
+                }
                 ui.set_fs_plain_lyrics(plain_model);
             }
         }
@@ -2831,7 +2837,12 @@ fn trigger_lyrics_fetch(st: &Rc<RefCell<AppState>>, _ui: &MainWindow, track: &Tr
     let rt = Arc::clone(&st.borrow().rt);
 
     rt.spawn(async move {
-        let res = fetch_lyrics(&http, &title, &artist, dur).await;
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            fetch_lyrics(&http, &title, &artist, dur),
+        )
+        .await
+        .unwrap_or(Ok(None));
         let _ = slint::invoke_from_event_loop(move || {
             LYRICS_RESULTS.with(|lr| {
                 lr.borrow_mut().push((req_gen, key, res));
@@ -2888,7 +2899,12 @@ fn trigger_preview_lyrics_fetch(st: &Rc<RefCell<AppState>>, _ui: &MainWindow, tr
     let rt = Arc::clone(&st.borrow().rt);
 
     rt.spawn(async move {
-        let res = fetch_lyrics(&http, &title, &artist, dur).await;
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            fetch_lyrics(&http, &title, &artist, dur),
+        )
+        .await
+        .unwrap_or(Ok(None));
         let _ = slint::invoke_from_event_loop(move || {
             PREVIEW_LYRICS_RESULTS.with(|lr| {
                 lr.borrow_mut().push((req_gen, key, res));
@@ -5954,7 +5970,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             let payload = serde_json::json!({
                 "app": "FckYandex",
-                "version": "2.7.1",
+                "version": "2.7.2",
                 "count": snapshot.len(),
                 "tracks": snapshot,
             });

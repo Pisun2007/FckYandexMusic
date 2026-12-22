@@ -67,19 +67,31 @@ pub async fn fetch_lyrics(
         title_candidates.push(bare_title.as_str());
     }
     let (lrc_res, zvuk_res, audset_ru_res) = tokio::join!(
-        fetch_lrclib_lyrics(
-            http,
-            &title_candidates,
-            &artist_candidates,
-            &bare_title,
-            &primary_artist,
-            artist,
-            &clean_title,
-            duration_secs,
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_lrclib_lyrics(
+                http,
+                &title_candidates,
+                &artist_candidates,
+                &bare_title,
+                &primary_artist,
+                artist,
+                &clean_title,
+                duration_secs,
+            ),
         ),
-        fetch_zvuk_lyrics(&title_candidates, &primary_artist, duration_secs),
-        fetch_audset_ru_lyrics(http, &title_candidates, &primary_artist, duration_secs)
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_zvuk_lyrics(&title_candidates, &primary_artist, duration_secs),
+        ),
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_audset_ru_lyrics(http, &title_candidates, &primary_artist, duration_secs),
+        )
     );
+    let lrc_res = lrc_res.ok().flatten();
+    let zvuk_res = zvuk_res.unwrap_or(Ok(None));
+    let audset_ru_res = audset_ru_res.unwrap_or(Ok(None));
 
     if let Some(p) = lrc_res.as_ref().filter(|p| p.has_synced) {
         return Ok(Some(p.clone()));
@@ -95,8 +107,12 @@ pub async fn fetch_lyrics(
         }
     }
 
-    let audset_net_res =
-        fetch_audset_net_lyrics(http, &title_candidates, &primary_artist, duration_secs).await;
+    let audset_net_res = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        fetch_audset_net_lyrics(http, &title_candidates, &primary_artist, duration_secs),
+    )
+    .await
+    .unwrap_or(Ok(None));
     if let Ok(Some(p)) = audset_net_res.as_ref() {
         if p.has_synced {
             return Ok(Some(p.clone()));
@@ -117,7 +133,12 @@ pub async fn fetch_lyrics(
     }
 
     for cand_title in &title_candidates {
-        if let Ok(Some(lirik_plain)) = fetch_lirik_web_id(http, cand_title, &primary_artist).await {
+        if let Ok(Ok(Some(lirik_plain))) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            fetch_lirik_web_id(http, cand_title, &primary_artist),
+        )
+        .await
+        {
             return Ok(Some(LyricsPayload {
                 has_synced: false,
                 lines: Vec::new(),
@@ -127,7 +148,12 @@ pub async fn fetch_lyrics(
     }
 
     for cand_title in &title_candidates {
-        if let Ok(Some(ovh_plain)) = fetch_lyrics_ovh(http, cand_title, &primary_artist).await {
+        if let Ok(Ok(Some(ovh_plain))) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            fetch_lyrics_ovh(http, cand_title, &primary_artist),
+        )
+        .await
+        {
             return Ok(Some(LyricsPayload {
                 has_synced: false,
                 lines: Vec::new(),
@@ -584,23 +610,24 @@ fn parse_audset_ru_search_html(html: &str) -> Vec<(String, String, String)> {
             .trim()
             .to_string();
         let tail = &title_start[title_end + 4..];
-        let limit = tail.len().min(600);
-        let artists = if let Some(ap) = tail[..limit].find("class=\"track-artists\"") {
-            let a_after = &tail[ap..];
-            if let Some(agt) = a_after.find('>') {
-                let a_inner = &a_after[agt + 1..];
-                if let Some(a_end) = a_inner.find("</div>") {
-                    decode_html_entities(&strip_html_tags(&a_inner[..a_end]))
-                        .trim()
-                        .to_string()
+        let next_track = tail.find(marker).unwrap_or(tail.len());
+        let artists = match tail[..next_track].find("class=\"track-artists\"") {
+            Some(ap) if ap < 1600 => {
+                let a_after = &tail[ap..];
+                if let Some(agt) = a_after.find('>') {
+                    let a_inner = &a_after[agt + 1..];
+                    if let Some(a_end) = a_inner.find("</div>") {
+                        decode_html_entities(&strip_html_tags(&a_inner[..a_end]))
+                            .trim()
+                            .to_string()
+                    } else {
+                        String::new()
+                    }
                 } else {
                     String::new()
                 }
-            } else {
-                String::new()
             }
-        } else {
-            String::new()
+            _ => String::new(),
         };
         if !title.is_empty() {
             out.push((id.to_string(), title, artists));
@@ -1646,6 +1673,15 @@ mod tests {
         let ph = r#"<p class="track-lyrics-text">Строка 1<br>Строка 2 &amp; 3</p>"#;
         let pl = parse_audset_ru_lyrics_html(ph).unwrap();
         assert_eq!(pl, vec!["Строка 1", "Строка 2 & 3"]);
+
+        let pad = format!("{}и{}", "a".repeat(599), "b".repeat(40));
+        let utf8_html = format!(
+            r#"<a class="track-name" href="/track/42">Тест</a>{}<div class="track-artists"><a>Артист</a></div>"#,
+            pad
+        );
+        let parsed_utf8 = parse_audset_ru_search_html(&utf8_html);
+        assert_eq!(parsed_utf8.len(), 1);
+        assert_eq!(parsed_utf8[0].2, "Артист");
     }
 
     #[test]
