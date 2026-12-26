@@ -1,0 +1,233 @@
+import { Theme } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { VecIcon, BrandMark, IconButton } from "components.slint";
+
+
+export component TrayPopupWindow inherits Window {
+    title: "FckYandex Tray";
+    width: 280px;
+    height: 184px;
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    default-font-family: Theme.font-sans;
+    default-font-size: Theme.text-body;
+
+    in property <string> track-title: "FckYandex";
+    in property <string> track-artist: "Ничего не играет";
+    in property <bool> has-cover: false;
+    in property <image> cover;
+    in property <bool> is-playing: false;
+
+    callback open-app();
+    callback prev-track();
+    callback play-pause();
+    callback next-track();
+    callback quit-app();
+    callback dismiss();
+
+    forward-focus: tp-scope;
+
+    tp-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            if (ev.text == " ") {
+                root.play-pause();
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: 8px;
+            background: #141118;
+            border-width: 1px;
+            border-color: #ffffff24;
+            clip: true;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+                alignment: space-between;
+
+                Rectangle {
+                    height: 44px;
+                    border-radius: 10px;
+                    background: hdr-ta.has-hover ? #ffffff12 : #ffffff08;
+                    animate background { duration: Theme.dur-hover; easing: ease-out; }
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 10px;
+                        spacing: 10px;
+
+                        Rectangle {
+                            width: 34px;
+                            height: 34px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            clip: true;
+                            background: #0a080d;
+                            border-width: 1px;
+                            border-color: Theme.border-image;
+
+                            if root.has-cover : Image {
+                                width: 100%;
+                                height: 100%;
+                                source: root.cover;
+                                image-fit: ImageFit.cover;
+                            }
+                            if !root.has-cover : BrandMark {
+                                mark-size: 34px;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: root.track-title;
+                                color: Theme.text-primary;
+                                font-size: 13px;
+                                font-weight: 700;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.track-artist;
+                                color: Theme.text-secondary;
+                                font-size: 11.5px;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    hdr-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-app(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 46px;
+                    alignment: center;
+                    spacing: 14px;
+
+                    IconButton {
+                        y: (parent.height - self.height) / 2;
+                        width: 36px;
+                        height: 36px;
+                        circular: true;
+                        subtle-surface: true;
+                        icon: Icons.prev-fill;
+                        icon-size: 15px;
+                        filled: true;
+                        a11y-label: "Предыдущий трек";
+                        clicked => { root.prev-track(); }
+                    }
+
+                    Rectangle {
+                        width: 44px;
+                        height: 44px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 22px;
+                        background: pp-ta.pressed
+                            ? #e11d48
+                            : (pp-ta.has-hover ? Theme.accent-hover : Theme.accent);
+                        border-width: 1px;
+                        border-color: #ffffff28;
+                        animate background { duration: Theme.dur-hover; easing: ease-out; }
+
+                        VecIcon {
+                            x: (parent.width - self.width) / 2 + (root.is-playing ? 0px : 1.5px);
+                            y: (parent.height - self.height) / 2;
+                            commands: root.is-playing ? Icons.pause-fill : Icons.play-fill;
+                            icon-size: 18px;
+                            stroke-w: 0px;
+                            fill-color: #ffffff;
+                        }
+
+                        pp-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.play-pause(); }
+                        }
+                    }
+
+                    IconButton {
+                        y: (parent.height - self.height) / 2;
+                        width: 36px;
+                        height: 36px;
+                        circular: true;
+                        subtle-surface: true;
+                        icon: Icons.next-fill;
+                        icon-size: 15px;
+                        filled: true;
+                        a11y-label: "Следующий трек";
+                        clicked => { root.next-track(); }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    height: 30px;
+                    spacing: 8px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 8px;
+                        background: open-ta.has-hover ? Theme.surface-control-hover : Theme.surface-control;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        animate background { duration: Theme.dur-hover; easing: ease-out; }
+
+                        Text {
+                            text: "Открыть";
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        open-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-app(); }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 8px;
+                        background: quit-ta.has-hover ? #e11d4833 : Theme.surface-control;
+                        border-width: 1px;
+                        border-color: quit-ta.has-hover ? #f43f5e77 : Theme.border-subtle;
+                        animate background { duration: Theme.dur-hover; easing: ease-out; }
+                        animate border-color { duration: Theme.dur-hover; easing: ease-out; }
+
+                        Text {
+                            text: "Выход";
+                            color: quit-ta.has-hover ? #fda4af : Theme.text-secondary;
+                            font-size: 12px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        quit-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.quit-app(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

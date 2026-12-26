@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Получение OAuth-токена Яндекс Музыки — FckYandex</title>
+<style>
+  :root {
+    --bg: #0b090d;
+    --surface: #141118;
+    --surface-2: #1c1824;
+    --border: rgba(255,255,255,0.11);
+    --text: #f7f6fa;
+    --text-2: #c6c1d0;
+    --muted: #9690a2;
+    --accent: #f43f5e;
+    --accent-hover: #fb7185;
+    --accent-soft: rgba(244,63,94,0.16);
+    --green: #22c55e;
+    --green-soft: rgba(34,197,94,0.15);
+    --amber: #f59e0b;
+    --amber-soft: rgba(245,158,11,0.13);
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 32px 20px 60px;
+    background:
+      radial-gradient(900px 400px at 84% -6%, rgba(244,63,94,0.18), transparent 62%),
+      radial-gradient(660px 340px at 10% 12%, rgba(34,197,94,0.10), transparent 58%),
+      var(--bg);
+    color: var(--text);
+    font: 15px/1.6 "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  .wrap { max-width: 840px; margin: 0 auto; }
+  header {
+    padding: 26px 28px;
+    border-radius: 20px;
+    border: 1px solid var(--border);
+    background: linear-gradient(145deg, rgba(28,15,24,0.94), rgba(16,13,20,0.96));
+    margin-bottom: 20px;
+  }
+  .badge {
+    display: inline-block;
+    padding: 3px 11px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    border: 1px solid rgba(244,63,94,0.38);
+    color: #fda4af;
+    font-size: 12px;
+    font-weight: 700;
+    margin-bottom: 10px;
+  }
+  .badge-green {
+    background: var(--green-soft);
+    border-color: rgba(34,197,94,0.4);
+    color: #86efac;
+  }
+  h1 { margin: 0; font-size: 26px; letter-spacing: -0.02em; line-height: 1.25; }
+  .lead { margin: 8px 0 0; color: var(--text-2); font-size: 14.5px; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 20px 24px;
+    margin-bottom: 16px;
+  }
+  .card-ext {
+    border-color: rgba(34,197,94,0.32);
+    background: linear-gradient(155deg, rgba(20,28,24,0.86), rgba(20,17,24,0.96));
+  }
+  .card h2 { margin: 0 0 10px; font-size: 17.5px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .two {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .mini {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    padding: 15px 17px;
+  }
+  .mini h3 { margin: 0 0 6px; font-size: 14.5px; color: var(--text); }
+  .mini p { margin: 0; color: var(--text-2); font-size: 13.5px; }
+  .step {
+    display: grid;
+    grid-template-columns: 32px 1fr;
+    gap: 14px;
+    padding: 13px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .step:last-child { border-bottom: 0; padding-bottom: 0; }
+  .num {
+    width: 32px; height: 32px; border-radius: 50%;
+    background: var(--accent-soft);
+    border: 1px solid rgba(244,63,94,0.45);
+    color: #fb7185;
+    font-weight: 700;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 14px;
+    margin-top: 2px;
+  }
+  .num-green {
+    background: var(--green-soft);
+    border-color: rgba(34,197,94,0.45);
+    color: #4ade80;
+  }
+  .step strong { color: var(--text); }
+  .step p { margin: 3px 0 0; color: var(--text-2); font-size: 14px; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    margin-top: 10px; padding: 11px 18px; border-radius: 11px;
+    background: var(--accent); color: #fff; text-decoration: none;
+    font-weight: 700; font-size: 14px; border: 0; cursor: pointer;
+    transition: background 150ms ease, transform 120ms ease;
+  }
+  .btn:hover { background: var(--accent-hover); }
+  .btn:active { transform: scale(0.98); }
+  .btn:focus-visible, textarea:focus-visible, a:focus-visible { outline: 2px solid var(--accent-hover); outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+  .btn-green { background: #16a34a; }
+  .btn-green:hover { background: var(--green); }
+  .btn-sec { background: var(--surface-2); border: 1px solid var(--border); color: var(--text); }
+  .btn-sec:hover { background: #262030; }
+  .url-box {
+    margin-top: 9px; padding: 10px 12px; border-radius: 10px;
+    background: #0e0b12; border: 1px solid var(--border);
+    font-family: Consolas, "Cascadia Mono", monospace; font-size: 12.2px;
+    color: #fda4af; word-break: break-all; user-select: all;
+  }
+  textarea {
+    width: 100%; padding: 11px 13px; border-radius: 10px;
+    background: #0e0b12; border: 1px solid var(--border);
+    color: var(--text); font: 13px/1.45 Consolas, "Cascadia Mono", monospace;
+    outline: none; resize: vertical;
+  }
+  textarea:focus { border-color: rgba(34,197,94,0.7); }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
+  .result {
+    margin-top: 12px; padding: 11px 14px; border-radius: 10px;
+    font-size: 13.5px; display: none; word-break: break-all;
+  }
+  .result.ok { display: block; background: var(--green-soft); border: 1px solid rgba(34,197,94,0.45); color: #bbf7d0; }
+  .result.err { display: block; background: var(--accent-soft); border: 1px solid rgba(244,63,94,0.45); color: #fecdd3; }
+  .callout {
+    border-left: 3px solid var(--green); background: var(--green-soft);
+    padding: 12px 15px; border-radius: 10px; color: #dcfce7; font-size: 13.6px; margin-top: 12px;
+  }
+  .warn {
+    border-left: 3px solid var(--amber); background: var(--amber-soft);
+    padding: 12px 15px; border-radius: 10px; color: #fef3c7; font-size: 13.6px; margin-top: 12px;
+  }
+  .browsers {
+    display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px;
+  }
+  .bchip {
+    font-size: 11.8px; color: var(--text-2);
+    background: rgba(255,255,255,0.06); border: 1px solid var(--border);
+    padding: 2px 9px; border-radius: 999px;
+  }
+  code {
+    background: rgba(255,255,255,0.08); color: #fda4af; padding: 1px 6px;
+    border-radius: 6px; font-family: Consolas, "Cascadia Mono", monospace; font-size: 12.5px;
+  }
+  kbd {
+    background: #231e2c; border: 1px solid rgba(255,255,255,0.18);
+    border-bottom-width: 2px; border-radius: 6px; padding: 1px 6px;
+    font: 12px Consolas, monospace; color: #f7f6fa;
+  }
+  a.ext { color: #fb7185; text-decoration: none; border-bottom: 1px solid rgba(251,113,133,0.4); }
+  footer { text-align: center; color: var(--muted); font-size: 12.5px; margin-top: 22px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Как получить OAuth-токен Яндекс Музыки</h1>
+    <p class="lead">Выберите удобный вариант: через расширение в один клик (для Chromium-браузеров) или вручную без установки чего-либо (подходит и для Firefox).</p>
+  </header>
+
+  <div class="card card-ext">
+    <h2>Способ 1 — Расширение в 1 клик <span class="badge badge-green" style="margin:0">Рекомендуется</span></h2>
+    <p style="margin:0 0 8px;color:var(--text-2);font-size:13.8px">Подходит для всех браузеров на базе Chromium:</p>
+    <div class="browsers">
+      <span class="bchip">Google Chrome</span>
+      <span class="bchip">Microsoft Edge</span>
+      <span class="bchip">Яндекс.Браузер</span>
+      <span class="bchip">Opera</span>
+      <span class="bchip">Brave</span>
+    </div>
+
+    <div class="step" style="margin-top:8px">
+      <div class="num num-green">1</div>
+      <div>
+        <strong>Скачайте и распакуйте ZIP-архив расширения</strong>
+        <p>После загрузки распакуйте архив <code>FckYandex-OAuth-Extension.zip</code> в любую удобную папку (не удаляйте её, пока пользуетесь расширением).</p>
+        <a class="btn btn-green" href="https://raw.githubusercontent.com/Pisun2007/FckYandexMusic/main/FckYandex-OAuth-Extension.zip" target="_blank" rel="noopener noreferrer">Скачать FckYandex-OAuth-Extension.zip</a>
+        <div class="url-box" style="color:#86efac">Прямая ссылка на архив расширения в репозитории GitHub</div>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num num-green">2</div>
+      <div>
+        <strong>Включите «Режим разработчика» и загрузите папку</strong>
+        <p>Откройте страницу расширений в браузере: <code>chrome://extensions</code> (для Edge — <code>edge://extensions</code>, Яндекс.Браузер — <code>browser://extensions</code>, Opera — <code>opera://extensions</code>, Brave — <code>brave://extensions</code>). Включите <strong>«Режим разработчика»</strong>, нажмите <strong>«Загрузить распакованное расширение»</strong> и выберите распакованную папку.</p>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num num-green">3</div>
+      <div>
+        <strong>Нажмите «Получить OAuth-токен» в расширении</strong>
+        <p>Войдите в аккаунт Яндекса (или создайте ID, если его ещё нет) и подтвердите доступ. Расширение само поймает токен, покажет зелёный значок <code>OK</code> и скопирует его в буфер обмена — просто вставьте в <strong>FckYandex</strong>.</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Способ 2 — Если у вас Firefox или вы не хотите ничего скачивать</h2>
+    <p style="margin:0 0 12px;color:var(--text-2);font-size:13.8px">Ручной способ работает в любом браузере без расширений.</p>
+
+    <div class="two">
+      <div class="mini">
+        <h3>Если вы уже вошли в Яндекс</h3>
+        <p>Перейдите по ссылке ниже, подтвердите доступ и скопируйте адресную строку с <code>#access_token=</code>.</p>
+      </div>
+      <div class="mini">
+        <h3>Если не вошли или нет аккаунта</h3>
+        <p>На странице Яндекса войдите в свой аккаунт или нажмите <strong>«Создать ID»</strong> — после регистрации вас сразу перекинет к выдаче токена.</p>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">1</div>
+      <div>
+        <strong>Откройте официальную страницу авторизации Яндекса</strong>
+        <a class="btn" href="https://oauth.yandex.ru/authorize?response_type=token&amp;client_id=23cabbbdc6cd418abb4b39c32c41195d" target="_blank" rel="noopener noreferrer">Открыть oauth.yandex.ru ↗</a>
+        <div class="url-box">https://oauth.yandex.ru/authorize?response_type=token&amp;client_id=23cabbbdc6cd418abb4b39c32c41195d</div>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">2</div>
+      <div>
+        <strong>Скопируйте ссылку с <code>#access_token=</code></strong>
+        <p>После нажатия «Войти как…» скопируйте адрес из строки браузера:</p>
+        <div class="url-box">https://music.yandex.ru/#access_token=<strong>y0_AgAAAA...</strong>&amp;token_type=bearer&amp;expires_in=...</div>
+        <p>Если страница успела переключиться — откройте историю (<kbd>Ctrl</kbd>+<kbd>H</kbd>) и скопируйте адрес записи с <code>access_token=</code>.</p>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">3</div>
+      <div>
+        <strong>Вставьте ссылку ниже, чтобы вытащить токен</strong>
+        <p style="margin-bottom:8px">Можно вставить полную ссылку прямо в FckYandex — или сразу вырезать токен здесь (работает локально, без интернета).</p>
+        <textarea id="raw" rows="2" placeholder="https://music.yandex.ru/#access_token=y0_AgAAAA...&token_type=bearer&expires_in=31535999"></textarea>
+        <div class="row">
+          <button class="btn" id="extractBtn" type="button" style="margin-top:0">Вытащить и скопировать токен</button>
+          <button class="btn btn-sec" id="clearBtn" type="button" style="margin-top:0">Очистить</button>
+        </div>
+        <div id="res" class="result" aria-live="polite"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="callout">
+    <strong>Безопасность:</strong> токен хранится только локально на вашем ПК в зашифрованном файле <code>%APPDATA%\FckYandex\token.crypt</code> (Windows DPAPI) и отправляется только в официальный API <code>api.music.yandex.net</code>. Никогда не вводите пароль Яндекса на сторонних сайтах.
+  </div>
+  <div class="warn">
+    Отозвать токен в любой момент можно в настройках Яндекс ID: <a class="ext" href="https://id.yandex.ru/security/access" target="_blank" rel="noopener noreferrer">id.yandex.ru/security/access ↗</a>.
+  </div>
+</div>
+
+<script>
+  function extractToken(raw) {
+    const s = (raw || "").trim();
+    if (!s) return "";
+    const m = s.match(/access_token=([^&\s#]+)/i);
+    if (m && m[1]) {
+      try { return decodeURIComponent(m[1]).trim(); } catch { return m[1].trim(); }
+    }
+    const bare = s.replace(/^OAuth\s+/i, "").replace(/^Bearer\s+/i, "").trim();
+    if (/^[A-Za-z0-9._\-]{16,}$/.test(bare)) return bare;
+    return "";
+  }
+  const rawEl = document.getElementById("raw");
+  const resEl = document.getElementById("res");
+  document.getElementById("extractBtn").addEventListener("click", async () => {
+    const tok = extractToken(rawEl.value);
+    if (!tok) {
+      resEl.className = "result err";
+      resEl.textContent = "Токен не найден. Вставьте полную ссылку с access_token=... или сам токен (y0_...).";
+      return;
+    }
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(tok);
+      copied = true;
+    } catch {
+      const tmp = document.createElement("textarea");
+      tmp.style.cssText = "position:fixed;opacity:0;top:-9999px;left:-9999px";
+      tmp.value = tok;
+      document.body.appendChild(tmp);
+      tmp.select();
+      try { copied = document.execCommand("copy"); } catch {}
+      document.body.removeChild(tmp);
+    }
+    resEl.className = "result ok";
+    resEl.innerHTML = (copied ? "<strong>✓ Токен скопирован в буфер обмена!</strong>" : "<strong>✓ Токен найден (выделите и скопируйте):</strong>")
+      + "<div style='margin-top:6px;font-family:Consolas,monospace;font-size:12.5px'>"
+      + tok.replace(/[<>&]/g, c => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]))
+      + "</div>";
+  });
+  document.getElementById("clearBtn").addEventListener("click", () => {
+    rawEl.value = "";
+    resEl.className = "result";
+    resEl.textContent = "";
+    rawEl.focus();
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,3237 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "tokens.slint";
+import { Icons } from "icons.slint";
+import {
+    TrackItem,
+    ArtistChip,
+    ReleaseItem,
+    WaveCategory,
+    VecIcon,
+    TrackRowCard,
+    MoreDotsButton,
+    FilterChip,
+    TogglePill,
+    ArtistLinks,
+    MetaBadge,
+} from "components.slint";
+
+
+component ViewHeader inherits VerticalLayout {
+    in property <string> title;
+    in property <string> subtitle;
+    spacing: 4px;
+
+    Text {
+        text: root.title;
+        color: Theme.text-primary;
+        font-family: Theme.font-sans;
+        font-size: Theme.text-h1;
+        font-weight: 700;
+    }
+
+    if root.subtitle != "" : Text {
+        text: root.subtitle;
+        color: Theme.text-secondary;
+        font-family: Theme.font-sans;
+        font-size: Theme.text-body;
+        wrap: word-wrap;
+    }
+}
+
+component SavedCompactRow inherits Rectangle {
+    in property <TrackItem> track;
+    in property <bool> is-current: false;
+    callback play-clicked();
+    callback toggle-like();
+    callback dislike-clicked();
+    callback open-album();
+    callback open-artist-chip(string, string);
+    callback more-clicked(TrackItem, length, length);
+
+    height: 56px;
+    border-radius: 10px;
+    background: root.is-current
+        ? Theme.surface-card-active
+        : (ta.has-hover ? Theme.surface-card-hover : transparent);
+    border-width: 1px;
+    border-color: fs.has-focus
+        ? Theme.border-focus
+        : (root.is-current ? #f43f5e55 : transparent);
+
+    animate background { duration: Theme.dur-hover; easing: ease-out; }
+
+    accessible-role: button;
+    accessible-label: root.track.title + " — " + root.track.artist;
+
+    fs := FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(ev) => {
+            if (ev.text == "\n" || ev.text == " ") {
+                root.play-clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        width: 100%; height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.play-clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 8px;
+        spacing: 12px;
+
+        Rectangle {
+            width: 42px;
+            height: 42px;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius-thumb;
+            clip: true;
+            background: #1b1721;
+            border-width: 1px;
+            border-color: Theme.border-image;
+
+            if root.track.has-cover : Image {
+                width: 100%; height: 100%;
+                source: root.track.cover;
+                image-fit: ImageFit.cover;
+            }
+            if !root.track.has-cover : VecIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                commands: Icons.disc;
+                icon-size: 18px;
+                stroke-color: Theme.text-muted;
+            }
+
+            if root.is-current || ta.has-hover : Rectangle {
+                width: 100%; height: 100%;
+                background: #0b090d8c;
+                VecIcon {
+                    x: (parent.width - self.width) / 2 + (root.is-current ? 0px : 1px);
+                    y: (parent.height - self.height) / 2;
+                    commands: root.is-current ? Icons.wave-bars : Icons.play-fill;
+                    icon-size: 15px;
+                    stroke-w: root.is-current ? 2.2px : 0px;
+                    stroke-color: root.is-current ? Theme.accent-hover : transparent;
+                    fill-color: root.is-current ? transparent : #ffffff;
+                }
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            clip: true;
+            background: transparent;
+
+            VerticalLayout {
+                width: 100%;
+                height: 100%;
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    width: 100%;
+                    text: root.track.title;
+                    color: sr-title-ta.has-hover ? Theme.accent-hover : (root.is-current ? #ffffff : Theme.text-primary);
+                    font-family: Theme.font-sans;
+                    font-size: Theme.text-card;
+                    font-weight: 600;
+                    overflow: elide;
+                    animate color { duration: Theme.dur-hover; easing: ease-out; }
+
+                    sr-title-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-album(); }
+                    }
+                }
+
+                ArtistLinks {
+                    width: 100%;
+                    artists: root.track.artists;
+                    fallback-artist: root.track.artist;
+                    font-size: Theme.text-caption;
+                    base-color: Theme.text-muted;
+                    hover-color: Theme.text-primary;
+                    link-enabled: true;
+                    artist-clicked(name, id) => { root.open-artist-chip(name, id); }
+                }
+            }
+        }
+
+        if root.track.fck-replaced : Rectangle {
+            width: 22px;
+            height: 22px;
+            y: (parent.height - self.height) / 2;
+            horizontal-stretch: 0;
+            background: transparent;
+            VecIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                commands: Icons.fck-censor;
+                icon-size: 14px;
+                stroke-w: 1.75px;
+                stroke-color: Theme.text-secondary;
+            }
+        }
+
+        Rectangle {
+            width: 30px;
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 15px;
+            background: heart-ta.has-hover ? Theme.accent-soft : transparent;
+
+            VecIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                commands: root.track.liked ? Icons.heart-fill : Icons.heart-outline;
+                icon-size: 14px;
+                stroke-w: root.track.liked ? 0px : 1.7px;
+                stroke-color: root.track.liked ? transparent : (heart-ta.has-hover ? Theme.accent : Theme.text-muted);
+                fill-color: root.track.liked ? (heart-ta.has-hover ? Theme.accent : #8a8694) : transparent;
+            }
+
+            heart-ta := TouchArea {
+                width: 100%; height: 100%;
+                mouse-cursor: pointer;
+                clicked => { root.toggle-like(); }
+            }
+        }
+
+        Rectangle {
+            width: 30px;
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 15px;
+            background: dl-ta.has-hover ? Theme.dislike-soft : transparent;
+
+            VecIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                commands: Icons.heart-broken;
+                icon-size: 14px;
+                stroke-w: 1.7px;
+                stroke-color: dl-ta.has-hover ? Theme.dislike : #8a8694;
+            }
+
+            dl-ta := TouchArea {
+                width: 100%; height: 100%;
+                mouse-cursor: pointer;
+                clicked => { root.dislike-clicked(); }
+            }
+        }
+
+        Text {
+            min-width: 38px;
+            text: root.track.duration;
+            color: Theme.text-secondary;
+            font-family: Theme.font-sans;
+            font-size: Theme.text-caption;
+            font-weight: 500;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+
+        MoreDotsButton {
+            y: (parent.height - self.height) / 2;
+            row-hovered: ta.has-hover || root.is-current;
+            clicked(px, py) => { root.more-clicked(root.track, px, py); }
+        }
+    }
+}
+
+export component SavedView inherits Rectangle {
+    in property <[TrackItem]> saved-left;
+    in property <[TrackItem]> saved-right;
+    in property <[TrackItem]> saved-all-tracks;
+    in property <int> total-count;
+    in property <string> total-count-label: "";
+    in property <bool> show-all: false;
+    in-out property <string> search-query: "";
+    in-out property <bool> search-focused: false;
+    in property <string> current-track-key;
+    callback play-track(string);
+    callback toggle-like(string);
+    callback dislike-track(string);
+    callback open-album(string, string, string);
+    callback open-artist(string, string);
+    callback more-track(TrackItem, length, length);
+    callback set-show-all(bool);
+    callback search-changed(string);
+
+    background: transparent;
+
+    if !root.show-all : ScrollView {
+        width: 100%;
+        height: 100%;
+
+        VerticalLayout {
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-top: 26px;
+            padding-bottom: 132px;
+            spacing: 22px;
+            alignment: start;
+
+            HorizontalLayout {
+                spacing: 16px;
+                alignment: start;
+
+                Rectangle {
+                    width: 56px;
+                    height: 56px;
+                    border-radius: 12px;
+                    background: @linear-gradient(135deg, #ff7a6a 0%, #f43f5e 52%, #7f1d2e 100%);
+                    border-width: 1px;
+                    border-color: #ffffff28;
+
+                    VecIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2 + 1px;
+                        commands: Icons.heart-fill;
+                        icon-size: 28px;
+                        stroke-w: 0px;
+                        fill-color: #fff2f0;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: "Сохранённое";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-sans;
+                        font-size: Theme.text-h1;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.total-count-label != "" ? root.total-count-label : (root.total-count + " трек(ов)");
+                        color: Theme.text-secondary;
+                        font-family: Theme.font-sans;
+                        font-size: Theme.text-card;
+                        font-weight: 500;
+                    }
+                }
+            }
+
+            if root.total-count == 0 : Rectangle {
+                height: 180px;
+                border-radius: Theme.radius-panel;
+                background: Theme.surface-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        alignment: center;
+                        VecIcon {
+                            commands: Icons.heart-outline;
+                            icon-size: 28px;
+                            stroke-color: Theme.text-muted;
+                        }
+                    }
+                    Text {
+                        text: "Пока пусто";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-title;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            if root.total-count > 0 : HorizontalLayout {
+                spacing: 32px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    spacing: 6px;
+                    alignment: start;
+                    for tr in root.saved-left : SavedCompactRow {
+                        track: tr;
+                        is-current: tr.key == root.current-track-key;
+                        play-clicked => { root.play-track(tr.key); }
+                        toggle-like => { root.toggle-like(tr.key); }
+                        dislike-clicked => { root.dislike-track(tr.key); }
+                        open-album => { root.open-album(tr.album-id, tr.album != "" ? tr.album : tr.title, tr.artist); }
+                        open-artist-chip(name, id) => { root.open-artist(name, id); }
+                        more-clicked(t, px, py) => { root.more-track(t, px, py); }
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    spacing: 6px;
+                    alignment: start;
+                    for tr in root.saved-right : SavedCompactRow {
+                        track: tr;
+                        is-current: tr.key == root.current-track-key;
+                        play-clicked => { root.play-track(tr.key); }
+                        toggle-like => { root.toggle-like(tr.key); }
+                        dislike-clicked => { root.dislike-track(tr.key); }
+                        open-album => { root.open-album(tr.album-id, tr.album != "" ? tr.album : tr.title, tr.artist); }
+                        open-artist-chip(name, id) => { root.open-artist(name, id); }
+                        more-clicked(t, px, py) => { root.more-track(t, px, py); }
+                    }
+                }
+            }
+
+            if root.total-count > 16 : HorizontalLayout {
+                alignment: center;
+                FilterChip {
+                    label: "Показать всё";
+                    icon: Icons.chevron-down;
+                    clicked => { root.set-show-all(true); }
+                }
+            }
+        }
+    }
+
+    if root.show-all : ScrollView {
+        width: 100%;
+        height: 100%;
+
+        VerticalLayout {
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-top: 20px;
+            padding-bottom: 132px;
+            spacing: 20px;
+            alignment: start;
+
+            HorizontalLayout {
+                alignment: start;
+                FilterChip {
+                    label: "Назад";
+                    icon: Icons.chevron-left;
+                    clicked => { root.set-show-all(false); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 24px;
+                alignment: start;
+
+                Rectangle {
+                    width: 132px;
+                    height: 132px;
+                    horizontal-stretch: 0;
+                    border-radius: 18px;
+                    background: @linear-gradient(135deg, #ff7a6a 0%, #f43f5e 52%, #7f1d2e 100%);
+                    border-width: 1px;
+                    border-color: #ffffff28;
+
+                    VecIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2 + 2px;
+                        commands: Icons.heart-fill;
+                        icon-size: 62px;
+                        stroke-w: 0px;
+                        fill-color: #fff2f0;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 4px;
+
+                    Text {
+                        text: "Плейлист";
+                        color: Theme.text-muted;
+                        font-family: Theme.font-sans;
+                        font-size: Theme.text-caption;
+                        font-weight: 500;
+                    }
+                    Text {
+                        text: "Сохранённое";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-sans;
+                        font-size: 36px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.search-query != ""
+                            ? ("Найдено: " + root.saved-all-tracks.length + " из " + root.total-count)
+                            : (root.total-count-label != "" ? root.total-count-label : (root.total-count + " трек(ов)"));
+                        color: Theme.text-secondary;
+                        font-family: Theme.font-sans;
+                        font-size: Theme.text-body;
+                        font-weight: 500;
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 40px;
+                border-radius: 20px;
+                background: saved-search-input.has-focus ? Theme.surface-input-focus : Theme.surface-input;
+                border-width: 1px;
+                border-color: saved-search-input.has-focus ? Theme.border-strong : Theme.border-default;
+                animate background { duration: Theme.dur-hover; easing: ease-out; }
+                animate border-color { duration: Theme.dur-hover; easing: ease-out; }
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 10px;
+                    spacing: 10px;
+
+                    Rectangle {
+                        width: 16px;
+                        horizontal-stretch: 0;
+                        background: transparent;
+                        VecIcon {
+                            y: (parent.height - self.height) / 2;
+                            commands: Icons.search;
+                            icon-size: 15px;
+                            stroke-color: saved-search-input.has-focus ? Theme.text-secondary : Theme.text-muted;
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        background: transparent;
+
+                        if root.search-query == "" && !saved-search-input.has-focus : Text {
+                            text: "Поиск трека";
+                            color: Theme.text-muted;
+                            font-family: Theme.font-sans;
+                            font-size: Theme.text-card;
+                            vertical-alignment: center;
+                            width: 100%;
+                            height: 100%;
+                        }
+
+                        saved-search-input := TextInput {
+                            width: 100%;
+                            height: 100%;
+                            text <=> root.search-query;
+                            property <bool> fi: self.has-focus;
+                            changed fi => { root.search-focused = self.fi; }
+                            color: Theme.text-primary;
+                            selection-background-color: #f43f5e77;
+                            selection-foreground-color: #ffffff;
+                            text-cursor-width: 1.5px;
+                            font-family: Theme.font-sans;
+                            font-size: Theme.text-card;
+                            vertical-alignment: center;
+                            single-line: true;
+                            edited => {
+                                root.search-changed(self.text);
+                            }
+                        }
+                    }
+
+                    if root.search-query != "" : Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        y: (parent.height - self.height) / 2;
+                        horizontal-stretch: 0;
+                        border-radius: 13px;
+                        background: clr-ta.has-hover ? Theme.surface-control-hover : transparent;
+                        animate background { duration: Theme.dur-hover; easing: ease-out; }
+
+                        VecIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            commands: Icons.win-close;
+                            icon-size: 12px;
+                            stroke-color: clr-ta.has-hover ? Theme.text-primary : Theme.text-muted;
+                        }
+                        clr-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.search-query = "";
+                                root.search-changed("");
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.saved-all-tracks.length == 0 : Rectangle {
+                height: 160px;
+                border-radius: Theme.radius-panel;
+                background: Theme.surface-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 12px;
+                    Text {
+                        text: root.search-query != ""
+                            ? "Ничего не найдено"
+                            : "Пока пусто";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-title;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                    if root.search-query != "" : HorizontalLayout {
+                        alignment: center;
+                        FilterChip {
+                            label: "Сбросить поиск";
+                            clicked => {
+                                root.search-query = "";
+                                root.search-changed("");
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.saved-all-tracks.length > 0 : VerticalLayout {
+                spacing: 4px;
+
+                for tr in root.saved-all-tracks : SavedCompactRow {
+                    track: tr;
+                    is-current: tr.key == root.current-track-key;
+                    play-clicked => { root.play-track(tr.key); }
+                    toggle-like => { root.toggle-like(tr.key); }
+                    dislike-clicked => { root.dislike-track(tr.key); }
+                    open-album => { root.open-album(tr.album-id, tr.album != "" ? tr.album : tr.title, tr.artist); }
+                    open-artist-chip(name, id) => { root.open-artist(name, id); }
+                    more-clicked(t, px, py) => { root.more-track(t, px, py); }
+                }
+            }
+        }
+    }
+}
+
+
+export component DislikedView inherits Rectangle {
+    in property <[TrackItem]> disliked-tracks;
+    in property <[string]> blocked-artists;
+    in-out property <int> active-tab: 0;
+    callback restore-track(string);
+    callback unblock-artist(string);
+    callback open-artist(string, string);
+    callback more-track(TrackItem, length, length);
+
+    background: transparent;
+
+    ScrollView {
+        width: 100%;
+        height: 100%;
+
+        VerticalLayout {
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-top: 26px;
+            padding-bottom: 132px;
+            spacing: 20px;
+            alignment: start;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 16px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text {
+                        text: "Не нравится";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-sans;
+                        font-size: Theme.text-h1;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.active-tab == 0
+                            ? "Эти треки исключены из «Моей волны», а вес их артистов понижен. Верните любой трек одним нажатием."
+                            : "Исполнители, скрытые через «Больше не рекомендовать от этого исполнителя».";
+                        color: Theme.text-secondary;
+                        font-size: Theme.text-body;
+                        wrap: word-wrap;
+                    }
+                }
+
+                Rectangle {
+                    height: 36px;
+                    width: dl-tabs.preferred-width + 8px;
+                    y: 6px;
+                    border-radius: 18px;
+                    background: Theme.surface-control;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    dl-tabs := HorizontalLayout {
+                        padding: 3px;
+                        spacing: 4px;
+
+                        for label[idx] in ["Треки", "Заблокированные исполнители"] : Rectangle {
+                            property <bool> act: root.active-tab == idx;
+                            height: 28px;
+                            min-width: dt.preferred-width + 26px;
+                            border-radius: 14px;
+                            background: act ? Theme.surface-pill-active : (dt-ta.has-hover ? Theme.surface-card-hover : transparent);
+                            animate background { duration: Theme.dur-hover; easing: ease-out; }
+
+                            dt := Text {
+                                text: label;
+                                color: act ? Theme.text-on-light : (dt-ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+                                font-size: Theme.text-caption;
+                                font-weight: act ? 700 : 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                animate color { duration: Theme.dur-hover; easing: ease-out; }
+                            }
+
+                            dt-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.active-tab = idx; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.active-tab == 0 && root.disliked-tracks.length == 0 : Rectangle {
+                height: 180px;
+                border-radius: Theme.radius-panel;
+                background: Theme.surface-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        alignment: center;
+                        VecIcon {
+                            commands: Icons.check;
+                            icon-size: 28px;
+                            stroke-color: Theme.success;
+                        }
+                    }
+                    Text {
+                        text: "Список пуст";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-title;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            if root.active-tab == 0 : VerticalLayout {
+                spacing: 8px;
+                for tr in root.disliked-tracks : HorizontalLayout {
+                    spacing: 10px;
+                    TrackRowCard {
+                        track: tr;
+                        is-current: false;
+                        show-source: false;
+                        show-reactions: false;
+                        horizontal-stretch: 1;
+                        more-clicked(t, px, py) => { root.more-track(t, px, py); }
+                    }
+
+                    Rectangle {
+                        width: 148px;
+                        height: 60px;
+                        border-radius: Theme.radius-card;
+                        background: res-ta.pressed ? Theme.surface-control-press : (res-ta.has-hover ? Theme.surface-control-hover : Theme.surface-card);
+                        border-width: 1px;
+                        border-color: res-ta.has-hover ? Theme.border-strong : Theme.border-subtle;
+                        animate background { duration: Theme.dur-hover; easing: ease-out; }
+                        animate border-color { duration: Theme.dur-hover; easing: ease-out; }
+
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 7px;
+                            Rectangle {
+                                width: 15px;
+                                background: transparent;
+                                VecIcon {
+                                    y: (parent.height - self.height) / 2;
+                                    commands: Icons.undo;
+                                    icon-size: 14px;
+                                    stroke-color: Theme.text-primary;
+                                }
+                            }
+                            Text {
+                                text: "Вернуть";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-card;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        res-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.restore-track(tr.key); }
+                        }
+                    }
+                }
+            }
+
+            if root.active-tab == 1 && root.blocked-artists.length == 0 : Rectangle {
+                height: 180px;
+                border-radius: Theme.radius-panel;
+                background: Theme.surface-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        alignment: center;
+                        VecIcon {
+                            commands: Icons.check;
+                            icon-size: 28px;
+                            stroke-color: Theme.success;
+                        }
+                    }
+                    Text {
+                        text: "Заблокированных исполнителей нет";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-title;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            if root.active-tab == 1 : VerticalLayout {
+                spacing: 8px;
+                for name in root.blocked-artists : HorizontalLayout {
+                    spacing: 10px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 60px;
+                        border-radius: Theme.radius-card;
+                        background: ba-ta.has-hover ? Theme.surface-card-hover : Theme.surface-card;
+                        border-width: 1px;
+                        border-color: ba-ta.has-hover ? Theme.border-strong : Theme.border-subtle;
+                        animate background { duration: Theme.dur-hover; easing: ease-out; }
+                        animate border-color { duration: Theme.dur-hover; easing: ease-out; }
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 16px;
+                            spacing: 12px;
+                            alignment: start;
+
+                            Rectangle {
+                                width: 36px;
+                                height: 36px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 18px;
+                                background: Theme.dislike-soft;
+
+                                VecIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    commands: Icons.ban;
+                                    icon-size: 16px;
+                                    stroke-color: Theme.dislike;
+                                }
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: name;
+                                color: ba-ta.has-hover ? Theme.accent-hover : Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                animate color { duration: Theme.dur-hover; easing: ease-out; }
+                            }
+                        }
+
+                        ba-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-artist(name, ""); }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 172px;
+                        height: 60px;
+                        border-radius: Theme.radius-card;
+                        background: unb-ta.pressed ? Theme.surface-control-press : (unb-ta.has-hover ? Theme.surface-control-hover : Theme.surface-card);
+                        border-width: 1px;
+                        border-color: unb-ta.has-hover ? Theme.border-strong : Theme.border-subtle;
+                        animate background { duration: Theme.dur-hover; easing: ease-out; }
+                        animate border-color { duration: Theme.dur-hover; easing: ease-out; }
+
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 7px;
+                            Rectangle {
+                                width: 15px;
+                                background: transparent;
+                                VecIcon {
+                                    y: (parent.height - self.height) / 2;
+                                    commands: Icons.undo;
+                                    icon-size: 14px;
+                                    stroke-color: Theme.text-primary;
+                                }
+                            }
+                            Text {
+                                text: "Разблокировать";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-card;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        unb-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.unblock-artist(name); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+export component SearchView inherits Rectangle {
+    in property <string> query;
+    in property <[TrackItem]> results;
+    in property <string> current-track-key;
+    in property <bool> searching: false;
+    in property <string> error-text: "";
+    in property <bool> has-more: false;
+    callback play-track(string);
+    callback like-track(string);
+    callback dislike-track(string);
+    callback open-artist(string, string);
+    callback open-album(string, string, string);
+    callback more-track(TrackItem, length, length);
+    callback clear-query();
+    callback load-more();
+
+    background: transparent;
+
+    ScrollView {
+        width: 100%;
+        height: 100%;
+
+        VerticalLayout {
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-top: 26px;
+            padding-bottom: 132px;
+            spacing: 20px;
+            alignment: start;
+
+            Text {
+                text: root.query == "" ? "Поиск" : "Поиск: «" + root.query + "»";
+                color: Theme.text-primary;
+                font-family: Theme.font-sans;
+                font-size: Theme.text-h1;
+                font-weight: 700;
+            }
+
+            if root.searching : Rectangle {
+                height: 120px;
+                border-radius: Theme.radius-panel;
+                background: Theme.surface-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                Text {
+                    text: "Идёт поиск…";
+                    color: Theme.text-secondary;
+                    font-size: Theme.text-body;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if !root.searching && root.error-text != "" && root.results.length == 0 : Rectangle {
+                height: 140px;
+                border-radius: Theme.radius-panel;
+                background: Theme.surface-card;
+                border-width: 1px;
+                border-color: #f59e0b55;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    padding: 16px;
+                    Text {
+                        text: "Не удалось выполнить поиск";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-title;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: root.error-text;
+                        color: Theme.text-secondary;
+                        font-size: Theme.text-caption;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if !root.searching && root.error-text == "" && root.results.length == 0 : Rectangle {
+                height: 160px;
+                border-radius: Theme.radius-panel;
+                background: Theme.surface-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    Text {
+                        text: root.query == ""
+                            ? "Введите название трека или артиста сверху"
+                            : "Ничего не найдено для «" + root.query + "»";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-title;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                    if root.query != "" : HorizontalLayout {
+                        alignment: center;
+                        FilterChip {
+                            label: "Сбросить запрос";
+                            clicked => { root.clear-query(); }
+                        }
+                    }
+                }
+            }
+
+            if !root.searching : VerticalLayout {
+                spacing: 8px;
+                for tr in root.results : TrackRowCard {
+                    track: tr;
+                    is-current: tr.key == root.current-track-key;
+                    show-source: false;
+                    link-title: true;
+                    link-artist: true;
+                    play-clicked => { root.play-track(tr.key); }
+                    like-clicked => { root.like-track(tr.key); }
+                    dislike-clicked => { root.dislike-track(tr.key); }
+                    title-clicked => { root.open-album(tr.album-id, tr.album != "" ? tr.album : tr.title, tr.artist); }
+                    artist-chip-clicked(name, id) => { root.open-artist(name, id); }
+                    more-clicked(t, px, py) => { root.more-track(t, px, py); }
+                }
+                if root.has-more : HorizontalLayout {
+                    alignment: center;
+                    padding-top: 8px;
+                    FilterChip {
+                        label: "Показать ещё";
+                        icon: Icons.chevron-down;
+                        clicked => { root.load-more(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+export component HistoryView inherits Rectangle {
+    in property <[TrackItem]> listened-tracks;
+    in property <[string]> search-queries;
+    in property <[TrackItem]> search-played-tracks;
+    in property <string> current-track-key;
+    in property <bool> has-more: false;
+    in-out property <int> active-tab: 0;
+    callback play-track(string);
+    callback like-track(string);
+    callback dislike-track(string);
+    callback open-artist(string, string);
+    callback open-album(string, string, string);
+    callback more-track(TrackItem, length, length);
+    callback run-search-query(string);
+    callback clear-search-history();
+    callback load-more();
+
+    background: transparent;
+
+    ScrollView {
+        width: 100%;
+        height: 100%;
+
+        VerticalLayout {
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-top: 26px;
+            padding-bottom: 132px;
+            spacing: 20px;
+            alignment: start;
+
+            HorizontalLayout {
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "История";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-sans;
+                        font-size: Theme.text-h1;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.active-tab == 0
+                            ? "Последние 100 прослушанных треков"
+                            : "Недавние запросы и треки, включённые из поиска";
+                        color: Theme.text-secondary;
+                        font-size: Theme.text-body;
+                    }
+                }
+
+                Rectangle {
+                    height: 36px;
+                    width: hist-tabs.preferred-width + 8px;
+                    y: 6px;
+                    border-radius: 18px;
+                    background: Theme.surface-control;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    hist-tabs := HorizontalLayout {
+                        padding: 3px;
+                        spacing: 4px;
+
+                        for label[idx] in ["Прослушано", "Поиск"] : Rectangle {
+                            property <bool> act: root.active-tab == idx;
+                            height: 28px;
+                            min-width: ht.preferred-width + 28px;
+                            border-radius: 14px;
+                            background: act ? Theme.surface-pill-active : (ht-ta.has-hover ? Theme.surface-card-hover : transparent);
+                            animate background { duration: Theme.dur-hover; easing: ease-out; }
+
+                            ht := Text {
+                                text: label;
+                                color: act ? Theme.text-on-light : (ht-ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+                                font-size: Theme.text-caption;
+                                font-weight: act ? 700 : 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                animate color { duration: Theme.dur-hover; easing: ease-out; }
+                            }
+
+                            ht-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.active-tab = idx; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.active-tab == 0 : VerticalLayout {
+                spacing: 8px;
+
+                if root.listened-tracks.length == 0 : Rectangle {
+                    height: 160px;
+                    border-radius: Theme.radius-panel;
+                    background: Theme.surface-card;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    Text {
+                        text: "История прослушиваний пока пуста";
+                        color: Theme.text-secondary;
+                        font-size: Theme.text-body;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                for tr in root.listened-tracks : TrackRowCard {
+                    track: tr;
+                    is-current: tr.key == root.current-track-key;
+                    show-source: false;
+                    link-title: true;
+                    link-artist: true;
+                    play-clicked => { root.play-track(tr.key); }
+                    like-clicked => { root.like-track(tr.key); }
+                    dislike-clicked => { root.dislike-track(tr.key); }
+                    title-clicked => { root.open-album(tr.album-id, tr.album != "" ? tr.album : tr.title, tr.artist); }
+                    artist-chip-clicked(name, id) => { root.open-artist(name, id); }
+                    more-clicked(t, px, py) => { root.more-track(t, px, py); }
+                }
+
+                if root.has-more : HorizontalLayout {
+                    alignment: center;
+                    padding-top: 8px;
+                    FilterChip {
+                        label: "Показать ещё";
+                        icon: Icons.chevron-down;
+                        clicked => { root.load-more(); }
+                    }
+                }
+            }
+
+            if root.active-tab == 1 : VerticalLayout {
+                spacing: 18px;
+
+                Rectangle {
+                    border-radius: Theme.radius-panel;
+                    background: Theme.surface-card;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: "История поиска";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-title;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            if root.search-queries.length > 0 : FilterChip {
+                                label: "Очистить";
+                                clicked => { root.clear-search-history(); }
+                            }
+                        }
+
+                        if root.search-queries.length == 0 : Text {
+                            text: "Запросов пока нет — найдите трек через строку поиска сверху";
+                            color: Theme.text-muted;
+                            font-size: Theme.text-caption;
+                        }
+
+                        if root.search-queries.length > 0 : ScrollView {
+                            height: 40px;
+                            width: 100%;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                for q in root.search-queries : FilterChip {
+                                    label: q;
+                                    icon: Icons.search;
+                                    clicked => { root.run-search-query(q); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "Треки, включённые из поиска";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-title;
+                        font-weight: 600;
+                    }
+
+                    if root.search-played-tracks.length == 0 : Rectangle {
+                        height: 120px;
+                        border-radius: Theme.radius-panel;
+                        background: Theme.surface-card;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        Text {
+                            text: "Здесь появятся треки, которые вы запустите из поиска";
+                            color: Theme.text-muted;
+                            font-size: Theme.text-caption;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    for tr in root.search-played-tracks : TrackRowCard {
+                        track: tr;
+                        is-current: tr.key == root.current-track-key;
+                        show-source: false;
+                        link-title: true;
+                        link-artist: true;
+                        play-clicked => { root.play-track(tr.key); }
+                        like-clicked => { root.like-track(tr.key); }
+                        dislike-clicked => { root.dislike-track(tr.key); }
+                        title-clicked => { root.open-album(tr.album-id, tr.album != "" ? tr.album : tr.title, tr.artist); }
+                        artist-chip-clicked(name, id) => { root.open-artist(name, id); }
+                        more-clicked(t, px, py) => { root.more-track(t, px, py); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+component BgThemeCard inherits Rectangle {
+    in property <string> label;
+    in property <string> subtitle;
+    in property <bool> has-preview: false;
+    in property <image> preview;
+    in property <bool> selected: false;
+    callback clicked();
+
+    horizontal-stretch: 1;
+    height: 112px;
+    border-radius: Theme.radius-card;
+    background: #100d15;
+    border-width: root.selected ? 2px : 1px;
+    border-color: root.selected ? Theme.accent : (ta.has-hover ? Theme.border-strong : Theme.border-subtle);
+    clip: true;
+
+    animate border-color { duration: Theme.dur-hover; easing: ease-out; }
+
+    if root.has-preview : Image {
+        width: 100%;
+        height: 100%;
+        source: root.preview;
+        image-fit: ImageFit.cover;
+        opacity: root.selected ? 0.96 : (ta.has-hover ? 0.88 : 0.72);
+    }
+
+    if !root.has-preview : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: @linear-gradient(135deg, #16121c 0%, #0b090d 100%);
+    }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: @linear-gradient(180deg, #00000018 0%, #09070cd8 100%);
+    }
+
+    VerticalLayout {
+        padding: 11px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            alignment: end;
+            if root.selected : Rectangle {
+                height: 20px;
+                width: sel-txt.preferred-width + 14px;
+                border-radius: 10px;
+                background: Theme.accent;
+                sel-txt := Text {
+                    text: "Выбран";
+                    color: #ffffff;
+                    font-size: 9.5px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 1px;
+            Text {
+                text: root.label;
+                color: #ffffff;
+                font-size: Theme.text-card;
+                font-weight: 700;
+                overflow: elide;
+            }
+            Text {
+                text: root.subtitle;
+                color: #d8d4e0;
+                font-size: Theme.text-micro;
+                overflow: elide;
+            }
+        }
+    }
+
+    ta := TouchArea {
+        width: 100%; height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component HotkeyRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> description;
+    in property <string> label;
+    in property <bool> recording: false;
+    in property <string> recording-label: "";
+    in property <bool> dimmed: false;
+    callback toggle-record();
+    callback clear();
+
+    alignment: space-between;
+    spacing: 12px;
+
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        spacing: 2px;
+        Text {
+            text: root.title;
+            color: Theme.text-primary;
+            font-size: Theme.text-body;
+            font-weight: 500;
+            opacity: root.dimmed ? 0.52 : 1.0;
+            animate opacity { duration: Theme.dur-hover; easing: ease-out; }
+        }
+        if root.description != "" : Text {
+            text: root.description;
+            color: Theme.text-secondary;
+            font-size: Theme.text-caption;
+            wrap: word-wrap;
+            opacity: root.dimmed ? 0.52 : 1.0;
+            animate opacity { duration: Theme.dur-hover; easing: ease-out; }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+
+        Rectangle {
+            height: 34px;
+            min-width: hk-txt.preferred-width + 32px;
+            y: 2px;
+            border-radius: Theme.radius-pill;
+            opacity: root.dimmed ? 0.52 : 1.0;
+            animate opacity { duration: Theme.dur-hover; easing: ease-out; }
+            background: root.recording
+                ? Theme.accent-soft
+                : (hk-ta.has-hover ? Theme.surface-control-hover : Theme.surface-control);
+            border-width: 1px;
+            border-color: root.recording
+                ? Theme.accent
+                : (hk-ta.has-hover ? Theme.border-strong : Theme.border-default);
+
+            animate background { duration: Theme.dur-hover; easing: ease-out; }
+            animate border-color { duration: Theme.dur-hover; easing: ease-out; }
+
+            hk-txt := Text {
+                text: root.recording ? (root.recording-label != "" ? root.recording-label : "Нажмите клавишу…") : root.label;
+                color: root.recording ? Theme.accent-hover : Theme.text-primary;
+                font-size: Theme.text-caption;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            hk-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.toggle-record(); }
+            }
+        }
+
+        if root.label != "Не задано" && !root.recording : Rectangle {
+            width: 34px;
+            height: 34px;
+            y: 2px;
+            border-radius: 17px;
+            opacity: root.dimmed ? 0.52 : 1.0;
+            animate opacity { duration: Theme.dur-hover; easing: ease-out; }
+            background: hkc-ta.has-hover ? Theme.surface-control-hover : Theme.surface-control;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+
+            VecIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                commands: Icons.win-close;
+                icon-size: 12px;
+                stroke-color: Theme.text-secondary;
+            }
+
+            hkc-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.clear(); }
+            }
+        }
+    }
+}
+
+export component SettingsView inherits Rectangle {
+    in-out property <bool> reduced-motion;
+    in-out property <bool> ambient-backdrop;
+    in-out property <bool> close-to-tray;
+    in property <string> app-data-path;
+    in property <float> cache-fill-ratio;
+    in property <string> cache-usage-label;
+    in-out property <bool> cache-enabled: true;
+    in-out property <int> cache-limit-gb: 3;
+    in-out property <string> bg-theme: "none";
+    in property <image> preview-bonbon;
+    in property <image> preview-sugar;
+    in property <image> preview-night;
+    in property <image> preview-carbon;
+    in property <image> preview-midnight;
+    in property <int> local-tracks-count: 0;
+    in-out property <bool> hotkeys-enabled: true;
+    in-out property <bool> hotkeys-strict: true;
+    in property <string> mute-hotkey-label: "Не задано";
+    in property <string> prev-hotkey-label: "Не задано";
+    in property <string> next-hotkey-label: "Не задано";
+    in property <string> recording-hotkey-slot: "";
+    in property <string> recording-hotkey-label: "";
+    in-out property <string> yandex-token: "";
+    in-out property <bool> token-visible: false;
+    in-out property <string> genius-token: "";
+    in-out property <bool> genius-token-visible: false;
+    in property <bool> genius-token-configured: false;
+    in property <[string]> output-devices;
+    in property <string> active-output-device: "";
+    in-out property <string> playlist-import-url: "";
+    in property <bool> playlist-import-busy: false;
+    in property <string> playlist-import-status: "";
+    in-out property <bool> settings-token-focused: false;
+    in-out property <bool> settings-genius-focused: false;
+    in-out property <bool> settings-playlist-focused: false;
+    in-out property <bool> fck-enabled: true;
+    in property <string> fck-status: "";
+    in property <bool> fck-busy: false;
+    callback clear-cache();
+    callback toggle-cache-enabled(bool);
+    callback set-cache-limit-gb(int);
+    callback select-bg-theme(string);
+    callback open-local-folder();
+    callback rescan-local-music();
+    callback save-yandex-token(string);
+    callback open-oauth-guide();
+    callback save-genius-token(string);
+    callback clear-genius-token();
+    callback open-genius-guide();
+    callback select-output-device(string);
+    callback refresh-output-devices();
+    callback import-playlist(string);
+    callback import-playlist-file();
+    callback export-playlist();
+    callback toggle-fck-enabled(bool);
+    callback refresh-fck-list();
+    callback toggle-hotkeys-enabled(bool);
+    callback toggle-hotkeys-strict(bool);
+    callback toggle-record-hotkey(string);
+    callback clear-hotkey(string);
+    callback toggle-reduced-motion(bool);
+    callback toggle-ambient-backdrop(bool);
+    callback toggle-close-to-tray(bool);
+
+    background: transparent;
+
+    ScrollView {
+        width: 100%;
+        height: 100%;
+
+        VerticalLayout {
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-top: 26px;
+            padding-bottom: 132px;
+            spacing: 18px;
+            alignment: start;
+
+            ViewHeader {
+                title: "Настройки";
+                subtitle: "";
+            }
+
+            Rectangle {
+                border-radius: Theme.radius-panel;
+                background: Theme.surface-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "Кэш";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-title;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: root.app-data-path;
+                                color: Theme.text-muted;
+                                font-size: Theme.text-caption;
+                                overflow: elide;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 34px;
+                            min-width: 132px;
+                            y: 2px;
+                            border-radius: Theme.radius-pill;
+                            background: root.cache-fill-ratio > 0.001
+                                ? (clr-ta.has-hover ? Theme.accent-soft : Theme.surface-control)
+                                : Theme.surface-card;
+                            border-width: 1px;
+                            border-color: root.cache-fill-ratio > 0.001
+                                ? (clr-ta.has-hover ? #f43f5e88 : Theme.border-default)
+                                : Theme.border-subtle;
+
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                spacing: 7px;
+                                alignment: center;
+
+                                Rectangle {
+                                    width: 14px;
+                                    background: transparent;
+                                    VecIcon {
+                                        y: (parent.height - self.height) / 2;
+                                        commands: Icons.trash;
+                                        icon-size: 13px;
+                                        stroke-color: root.cache-fill-ratio > 0.001 ? Theme.text-primary : Theme.text-muted;
+                                    }
+                                }
+                                Text {
+                                    text: "Очистить всё";
+                                    color: root.cache-fill-ratio > 0.001 ? Theme.text-primary : Theme.text-muted;
+                                    font-size: Theme.text-caption;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            clr-ta := TouchArea {
+                                enabled: root.cache-fill-ratio > 0.001;
+                                mouse-cursor: root.cache-fill-ratio > 0.001 ? pointer : default;
+                                clicked => { root.clear-cache(); }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: "Заполнение офлайн-кэша (лимит " + root.cache-limit-gb + " ГБ, авто-вытеснение LRU)";
+                            color: Theme.text-secondary;
+                            font-size: Theme.text-caption;
+                        }
+                        Text {
+                            text: root.cache-usage-label;
+                            color: Theme.text-primary;
+                            font-size: Theme.text-caption;
+                            font-weight: 600;
+                        }
+                    }
+
+                    Rectangle {
+                        height: 8px;
+                        border-radius: 4px;
+                        background: #ffffff18;
+                        clip: true;
+
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width * max(0.0, min(1.0, root.cache-fill-ratio));
+                            height: 100%;
+                            border-radius: 4px;
+                            background: @linear-gradient(90deg, #f43f5e 0%, #fb7185 100%);
+                            animate width { duration: Theme.dur-panel; easing: ease-out; }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "Лимит размера кэша";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 500;
+                            }
+                            Text {
+                                text: "От 1 до 10 ГБ (по умолчанию 3 ГБ)";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+
+                            Rectangle {
+                                width: 32px; height: 32px;
+                                border-radius: 16px;
+                                background: m-ta.has-hover && root.cache-limit-gb > 1 ? Theme.surface-control-hover : Theme.surface-control;
+                                border-width: 1px;
+                                border-color: Theme.border-default;
+                                VecIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    commands: Icons.minus;
+                                    icon-size: 13px;
+                                    stroke-color: root.cache-limit-gb > 1 ? Theme.text-primary : Theme.text-muted;
+                                }
+                                m-ta := TouchArea {
+                                    enabled: root.cache-limit-gb > 1;
+                                    mouse-cursor: root.cache-limit-gb > 1 ? pointer : default;
+                                    clicked => { root.set-cache-limit-gb(root.cache-limit-gb - 1); }
+                                }
+                            }
+
+                            Text {
+                                width: 52px;
+                                text: root.cache-limit-gb + " ГБ";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-card;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 32px; height: 32px;
+                                border-radius: 16px;
+                                background: p-ta.has-hover && root.cache-limit-gb < 10 ? Theme.surface-control-hover : Theme.surface-control;
+                                border-width: 1px;
+                                border-color: Theme.border-default;
+                                VecIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    commands: Icons.plus;
+                                    icon-size: 13px;
+                                    stroke-color: root.cache-limit-gb < 10 ? Theme.text-primary : Theme.text-muted;
+                                }
+                                p-ta := TouchArea {
+                                    enabled: root.cache-limit-gb < 10;
+                                    mouse-cursor: root.cache-limit-gb < 10 ? pointer : default;
+                                    clicked => { root.set-cache-limit-gb(root.cache-limit-gb + 1); }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: "Кэширование аудио";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 500;
+                            }
+                            Text {
+                                text: "Сохраняет треки на диск для быстрого повторного запуска; при выключении треки стримятся заново";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                                wrap: word-wrap;
+                            }
+                        }
+                        TogglePill {
+                            label: root.cache-enabled ? "Вкл" : "Выкл";
+                            checked <=> root.cache-enabled;
+                            toggled(on) => { root.toggle-cache-enabled(on); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                border-radius: Theme.radius-panel;
+                background: Theme.surface-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 14px;
+
+                    Text {
+                        text: "Яндекс Музыка и FckCensor";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-title;
+                        font-weight: 600;
+                    }
+
+                    VerticalLayout {
+                        spacing: 6px;
+
+                        Text {
+                            text: "Токен Яндекс Музыки (OAuth)";
+                            color: Theme.text-primary;
+                            font-size: Theme.text-body;
+                            font-weight: 500;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 34px;
+                                border-radius: 10px;
+                                background: Theme.surface-control;
+                                border-width: 1px;
+                                border-color: token-input.has-focus ? Theme.border-focus : Theme.border-default;
+                                clip: true;
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 6px;
+                                    spacing: 6px;
+                                    alignment: start;
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        clip: true;
+                                        background: transparent;
+
+                                        if root.yandex-token == "" && !token-input.has-focus : Text {
+                                            width: 100%;
+                                            height: 100%;
+                                            text: "Вставьте токен (y0_...) или ссылку редиректа";
+                                            color: Theme.text-muted;
+                                            font-size: Theme.text-caption;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+
+                                        token-input := TextInput {
+                                            width: 100%;
+                                            height: 100%;
+                                            text <=> root.yandex-token;
+                                            input-type: root.token-visible ? InputType.text : InputType.password;
+                                            single-line: true;
+                                            color: Theme.text-primary;
+                                            font-family: Theme.font-sans;
+                                            font-size: Theme.text-caption;
+                                            vertical-alignment: center;
+                                            changed has-focus => {
+                                                root.settings-token-focused = self.has-focus;
+                                                if (self.has-focus) {
+                                                    root.settings-genius-focused = false;
+                                                    root.settings-playlist-focused = false;
+                                                }
+                                            }
+                                            accepted => { root.save-yandex-token(self.text); }
+                                            edited => { root.settings-token-focused = true; root.settings-genius-focused = false; root.settings-playlist-focused = false; }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        width: 26px;
+                                        height: 26px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 13px;
+                                        background: tok-eye-ta.has-hover ? Theme.surface-control-hover : transparent;
+                                        VecIcon {
+                                            x: 5px; y: 5px;
+                                            commands: root.token-visible ? Icons.eye-off : Icons.eye;
+                                            icon-size: 14px;
+                                            stroke-color: Theme.text-secondary;
+                                        }
+                                        tok-eye-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.token-visible = !root.token-visible; }
+                                        }
+                                    }
+                                }
+                            }
+
+                            FilterChip {
+                                label: "Сохранить";
+                                active: root.yandex-token != "";
+                                clicked => { root.save-yandex-token(root.yandex-token); }
+                            }
+                        }
+
+                        Text {
+                            text: "Токен никуда на наши серверы не уходит — он хранится только локально на вашем ПК в зашифрованном файле (%APPDATA%\\FckYandex\\token.crypt). Никому его не передавайте!";
+                            color: Theme.text-secondary;
+                            font-size: Theme.text-caption;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            Rectangle {
+                                height: 26px;
+                                width: sg-row.preferred-width + 16px;
+                                border-radius: 7px;
+                                background: sg-ta.has-hover ? #f43f5e1a : transparent;
+                                animate background { duration: Theme.dur-hover; easing: ease-out; }
+
+                                sg-row := HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 6px;
+                                    spacing: 6px;
+                                    alignment: center;
+                                    Text {
+                                        text: "Как получить OAuth-токен? (инструкция в браузере)";
+                                        color: sg-ta.has-hover ? #fda4af : Theme.accent-hover;
+                                        font-size: Theme.text-caption;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        width: 12px;
+                                        background: transparent;
+                                        VecIcon {
+                                            y: (parent.height - self.height) / 2;
+                                            commands: Icons.external-link;
+                                            icon-size: 12px;
+                                            stroke-color: sg-ta.has-hover ? #fda4af : Theme.accent-hover;
+                                        }
+                                    }
+                                }
+                                sg-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-oauth-guide(); }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    VerticalLayout {
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: "Genius API";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+                            if root.genius-token-configured : MetaBadge {
+                                text: "Приоритет №1";
+                                text-color: Theme.success;
+                            }
+                        }
+
+                        Text {
+                            text: "Ваш API для текстов караоке и текста";
+                            color: Theme.text-secondary;
+                            font-size: Theme.text-caption;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 34px;
+                                border-radius: 10px;
+                                background: Theme.surface-control;
+                                border-width: 1px;
+                                border-color: genius-input.has-focus ? Theme.border-focus : Theme.border-default;
+                                clip: true;
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 6px;
+                                    spacing: 6px;
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        clip: true;
+                                        background: transparent;
+
+                                        if root.genius-token == "" && !genius-input.has-focus : Text {
+                                            width: 100%;
+                                            height: 100%;
+                                            text: "Необязательно · вставьте Client Access Token";
+                                            color: Theme.text-muted;
+                                            font-size: Theme.text-caption;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+
+                                        genius-input := TextInput {
+                                            width: 100%;
+                                            height: 100%;
+                                            text <=> root.genius-token;
+                                            input-type: root.genius-token-visible ? InputType.text : InputType.password;
+                                            single-line: true;
+                                            color: Theme.text-primary;
+                                            font-family: Theme.font-sans;
+                                            font-size: Theme.text-caption;
+                                            vertical-alignment: center;
+                                            changed has-focus => {
+                                                root.settings-genius-focused = self.has-focus;
+                                                if (self.has-focus) {
+                                                    root.settings-token-focused = false;
+                                                    root.settings-playlist-focused = false;
+                                                }
+                                            }
+                                            accepted => { root.save-genius-token(self.text); }
+                                            edited => { root.settings-genius-focused = true; root.settings-token-focused = false; root.settings-playlist-focused = false; }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        width: 26px;
+                                        height: 26px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 13px;
+                                        background: gen-eye-ta.has-hover ? Theme.surface-control-hover : transparent;
+                                        VecIcon {
+                                            x: 5px; y: 5px;
+                                            commands: root.genius-token-visible ? Icons.eye-off : Icons.eye;
+                                            icon-size: 14px;
+                                            stroke-color: Theme.text-secondary;
+                                        }
+                                        gen-eye-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.genius-token-visible = !root.genius-token-visible; }
+                                        }
+                                    }
+                                }
+                            }
+
+                            FilterChip {
+                                label: "Сохранить";
+                                active: root.genius-token != "";
+                                clicked => { root.save-genius-token(root.genius-token); }
+                            }
+
+                            if root.genius-token-configured : FilterChip {
+                                label: "Очистить";
+                                clicked => {
+                                    root.genius-token = "";
+                                    root.clear-genius-token();
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            Rectangle {
+                                height: 26px;
+                                width: gg-row.preferred-width + 16px;
+                                border-radius: 7px;
+                                background: gg-ta.has-hover ? #f43f5e1a : transparent;
+                                animate background { duration: Theme.dur-hover; easing: ease-out; }
+
+                                gg-row := HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 6px;
+                                    spacing: 6px;
+                                    alignment: center;
+                                    Text {
+                                        text: "Как получить Genius API токен? (инструкция в браузере)";
+                                        color: gg-ta.has-hover ? #fda4af : Theme.accent-hover;
+                                        font-size: Theme.text-caption;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        width: 12px;
+                                        background: transparent;
+                                        VecIcon {
+                                            y: (parent.height - self.height) / 2;
+                                            commands: Icons.external-link;
+                                            icon-size: 12px;
+                                            stroke-color: gg-ta.has-hover ? #fda4af : Theme.accent-hover;
+                                        }
+                                    }
+                                }
+                                gg-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-genius-guide(); }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    VerticalLayout {
+                        spacing: 6px;
+
+                        Text {
+                            text: "Импорт плейлиста";
+                            color: Theme.text-primary;
+                            font-size: Theme.text-body;
+                            font-weight: 500;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 34px;
+                                border-radius: 10px;
+                                background: Theme.surface-control;
+                                border-width: 1px;
+                                border-color: pl-input.has-focus ? Theme.border-focus : Theme.border-default;
+                                clip: true;
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    alignment: start;
+
+                                    pl-input := TextInput {
+                                        width: 100%;
+                                        height: 100%;
+                                        text <=> root.playlist-import-url;
+                                        single-line: true;
+                                        enabled: !root.playlist-import-busy;
+                                        color: Theme.text-primary;
+                                        font-family: Theme.font-sans;
+                                        font-size: Theme.text-caption;
+                                        vertical-alignment: center;
+                                        changed has-focus => {
+                                            root.settings-playlist-focused = self.has-focus;
+                                            if (self.has-focus) {
+                                                root.settings-token-focused = false;
+                                                root.settings-genius-focused = false;
+                                            }
+                                        }
+                                        edited => { root.settings-playlist-focused = true; root.settings-token-focused = false; root.settings-genius-focused = false; }
+                                        accepted => {
+                                            if (!root.playlist-import-busy && self.text != "") {
+                                                root.import-playlist(self.text);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            FilterChip {
+                                label: root.playlist-import-busy ? "Импорт…" : "Импортировать";
+                                active: root.playlist-import-busy || root.playlist-import-url != "";
+                                clicked => {
+                                    if (!root.playlist-import-busy && root.playlist-import-url != "") {
+                                        root.import-playlist(root.playlist-import-url);
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.playlist-import-status != "" : Text {
+                            text: root.playlist-import-status;
+                            color: Theme.text-secondary;
+                            font-size: Theme.text-caption;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: "Плейлист приложения (JSON)";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 500;
+                            }
+                            Text {
+                                text: "Экспорт и импорт всех сохранённых треков в файл JSON (в текущем порядке)";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                                wrap: word-wrap;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            FilterChip {
+                                label: "Импортировать файл";
+                                icon: Icons.folder;
+                                clicked => { root.import-playlist-file(); }
+                            }
+                            FilterChip {
+                                label: "Сохранить";
+                                icon: Icons.copy;
+                                clicked => { root.export-playlist(); }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "FckCensor (нецензурные версии)";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 500;
+                            }
+                            Text {
+                                text: "Автоматически заменяет аудио и метаданные треков с цензурой";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                            }
+                        }
+                        TogglePill {
+                            label: root.fck-enabled ? "Вкл" : "Выкл";
+                            checked <=> root.fck-enabled;
+                            toggled(v) => { root.toggle-fck-enabled(v); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 12px;
+                        Text {
+                            text: root.fck-status;
+                            color: Theme.text-secondary;
+                            font-size: Theme.text-caption;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            wrap: word-wrap;
+                        }
+                        FilterChip {
+                            label: root.fck-busy ? "Обновление…" : "Обновить список";
+                            active: root.fck-busy;
+                            clicked => { if (!root.fck-busy) { root.refresh-fck-list(); } }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                border-radius: Theme.radius-panel;
+                background: Theme.surface-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 14px;
+
+                    Text {
+                        text: "Оформление и производительность";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-title;
+                        font-weight: 600;
+                    }
+
+                    VerticalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "Задний фон";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 500;
+                            }
+                            Text {
+                                text: "По умолчанию выключен. Темы SoundCloud-Desktop (MIT)";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            BgThemeCard {
+                                label: "Без фона";
+                                subtitle: "Чистый тёмный";
+                                selected: root.bg-theme == "none" || root.bg-theme == "";
+                                clicked => { root.select-bg-theme("none"); }
+                            }
+                            BgThemeCard {
+                                label: "Bonbon";
+                                subtitle: "Розово-синий";
+                                has-preview: true;
+                                preview: root.preview-bonbon;
+                                selected: root.bg-theme == "bonbon";
+                                clicked => { root.select-bg-theme("bonbon"); }
+                            }
+                            BgThemeCard {
+                                label: "Sugar Cloud";
+                                subtitle: "Облака и неон";
+                                has-preview: true;
+                                preview: root.preview-sugar;
+                                selected: root.bg-theme == "sugar-cloud";
+                                clicked => { root.select-bg-theme("sugar-cloud"); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            BgThemeCard {
+                                label: "Night Flight";
+                                subtitle: "Ночной горизонт";
+                                has-preview: true;
+                                preview: root.preview-night;
+                                selected: root.bg-theme == "night-flight";
+                                clicked => { root.select-bg-theme("night-flight"); }
+                            }
+                            BgThemeCard {
+                                label: "Carbon";
+                                subtitle: "Графитовый";
+                                has-preview: true;
+                                preview: root.preview-carbon;
+                                selected: root.bg-theme == "carbon";
+                                clicked => { root.select-bg-theme("carbon"); }
+                            }
+                            BgThemeCard {
+                                label: "Midnight";
+                                subtitle: "Глубокий синий";
+                                has-preview: true;
+                                preview: root.preview-midnight;
+                                selected: root.bg-theme == "midnight";
+                                clicked => { root.select-bg-theme("midnight"); }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "Размытый фон под обложку";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 500;
+                            }
+                            Text {
+                                text: "Размывается один раз при смене трека и кэшируется";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                            }
+                        }
+                        TogglePill {
+                            label: root.ambient-backdrop ? "Вкл" : "Выкл";
+                            checked <=> root.ambient-backdrop;
+                            toggled(v) => { root.toggle-ambient-backdrop(v); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "Уменьшить анимации";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 500;
+                            }
+                            Text {
+                                text: "Отключает переходы и делает отклики мгновенными";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                            }
+                        }
+                        TogglePill {
+                            label: root.reduced-motion ? "Вкл" : "Выкл";
+                            checked <=> root.reduced-motion;
+                            toggled(v) => { root.toggle-reduced-motion(v); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "Сворачивать в трей по крестику";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 500;
+                            }
+                            Text {
+                                text: "Окно скрывается, выход — из меню трея";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                            }
+                        }
+                        TogglePill {
+                            label: root.close-to-tray ? "Вкл" : "Выкл";
+                            checked <=> root.close-to-tray;
+                            toggled(v) => { root.toggle-close-to-tray(v); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                border-radius: Theme.radius-panel;
+                background: Theme.surface-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+
+                    HotkeyRow {
+                        dimmed: !root.hotkeys-enabled;
+                        title: "Выключить звук";
+                        description: "Мут громкости (для мега сильных игроков)";
+                        label: root.mute-hotkey-label;
+                        recording: root.recording-hotkey-slot == "mute";
+            recording-label: root.recording-hotkey-label;
+                        toggle-record => { root.toggle-record-hotkey("mute"); }
+                        clear => { root.clear-hotkey("mute"); }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HotkeyRow {
+                        dimmed: !root.hotkeys-enabled;
+                        title: "Следующий трек";
+                        description: "";
+                        label: root.next-hotkey-label;
+                        recording: root.recording-hotkey-slot == "next";
+            recording-label: root.recording-hotkey-label;
+                        toggle-record => { root.toggle-record-hotkey("next"); }
+                        clear => { root.clear-hotkey("next"); }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HotkeyRow {
+                        dimmed: !root.hotkeys-enabled;
+                        title: "Предыдущий трек";
+                        description: "";
+                        label: root.prev-hotkey-label;
+                        recording: root.recording-hotkey-slot == "prev";
+            recording-label: root.recording-hotkey-label;
+                        toggle-record => { root.toggle-record-hotkey("prev"); }
+                        clear => { root.clear-hotkey("prev"); }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "Горячие клавиши";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 500;
+                            }
+                            Text {
+                                text: "Включает или отключает глобальные сочетания клавиш";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                            }
+                        }
+                        TogglePill {
+                            label: root.hotkeys-enabled ? "Вкл" : "Выкл";
+                            checked <=> root.hotkeys-enabled;
+                            toggled(v) => { root.toggle-hotkeys-enabled(v); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: "Строгость сочетания клавиш";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 500;
+                            }
+                            Text {
+                                text: "Срабатывает только при точном нажатии заданных клавиш без лишних";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                                wrap: word-wrap;
+                            }
+                        }
+                        TogglePill {
+                            label: root.hotkeys-strict ? "Вкл" : "Выкл";
+                            checked <=> root.hotkeys-strict;
+                            toggled(v) => { root.toggle-hotkeys-strict(v); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    VerticalLayout {
+                        spacing: 10px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text {
+                                    text: "Устройство вывода звука";
+                                    color: Theme.text-primary;
+                                    font-size: Theme.text-body;
+                                    font-weight: 500;
+                                }
+                                Text {
+                                    text: root.active-output-device != "" ? root.active-output-device : "По умолчанию (система)";
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.text-caption;
+                                    overflow: elide;
+                                }
+                            }
+                            FilterChip {
+                                label: "Обновить";
+                                icon: Icons.refresh;
+                                clicked => { root.refresh-output-devices(); }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 4px;
+                            Rectangle {
+                                property <bool> sel: root.active-output-device == "";
+                                height: 34px;
+                                border-radius: 10px;
+                                background: sel ? Theme.accent-soft : (sd-ta.has-hover ? Theme.surface-control-hover : Theme.surface-control);
+                                border-width: 1px;
+                                border-color: sel ? #f43f5e66 : Theme.border-subtle;
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: "По умолчанию (система)";
+                                        color: sel ? Theme.accent-hover : Theme.text-primary;
+                                        font-size: Theme.text-caption;
+                                        font-weight: sel ? 600 : 500;
+                                        vertical-alignment: center;
+                                    }
+                                    if sel : VecIcon {
+                                        y: (parent.height - self.height) / 2;
+                                        commands: Icons.check;
+                                        icon-size: 14px;
+                                        stroke-color: Theme.accent-hover;
+                                    }
+                                }
+                                sd-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select-output-device(""); }
+                                }
+                            }
+                            for dev in root.output-devices : Rectangle {
+                                property <bool> sel: root.active-output-device == dev;
+                                height: 34px;
+                                border-radius: 10px;
+                                background: sel ? Theme.accent-soft : (sdev-ta.has-hover ? Theme.surface-control-hover : Theme.surface-control);
+                                border-width: 1px;
+                                border-color: sel ? #f43f5e66 : Theme.border-subtle;
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: dev;
+                                        color: sel ? Theme.accent-hover : Theme.text-primary;
+                                        font-size: Theme.text-caption;
+                                        font-weight: sel ? 600 : 500;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    if sel : VecIcon {
+                                        y: (parent.height - self.height) / 2;
+                                        commands: Icons.check;
+                                        icon-size: 14px;
+                                        stroke-color: Theme.accent-hover;
+                                    }
+                                }
+                                sdev-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select-output-device(dev); }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "Локальная музыка";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-body;
+                                font-weight: 500;
+                            }
+                            Text {
+                                text: "Найдено файлов в папке «Музыка»: " + root.local-tracks-count;
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            FilterChip {
+                                label: "Открыть папку";
+                                icon: Icons.folder;
+                                clicked => { root.open-local-folder(); }
+                            }
+                            FilterChip {
+                                label: "Пересканировать";
+                                icon: Icons.refresh;
+                                clicked => { root.rescan-local-music(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+export component ArtistView inherits Rectangle {
+    in property <string> artist-name: "";
+    in property <string> artist-genre: "";
+    in property <string> artist-listeners: "";
+    in property <int> photo-count: 0;
+    in property <bool> has-cover: false;
+    in property <image> cover;
+    in property <bool> loading: false;
+    in property <string> error-text: "";
+    in property <[TrackItem]> top-tracks;
+    in property <[ReleaseItem]> releases;
+    in property <string> current-track-key: "";
+    callback go-back();
+    callback open-photo();
+    callback play-track(string);
+    callback like-track(string);
+    callback dislike-track(string);
+    callback more-track(TrackItem, length, length);
+    callback open-artist(string, string);
+    callback open-album(string, string, string);
+
+    background: transparent;
+
+    ScrollView {
+        width: 100%; height: 100%;
+
+        VerticalLayout {
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-top: 24px;
+            padding-bottom: 132px;
+            spacing: 20px;
+            alignment: start;
+
+            HorizontalLayout {
+                spacing: 18px;
+                alignment: start;
+
+                Rectangle {
+                    width: 84px;
+                    height: 84px;
+                    border-radius: 42px;
+                    clip: true;
+                    background: #1b1721;
+                    border-width: 1px;
+                    border-color: root.has-cover && art-cov-ta.has-hover ? Theme.border-strong : Theme.border-image;
+                    animate border-color { duration: Theme.dur-hover; easing: ease-out; }
+
+                    if root.has-cover : Image {
+                        width: 100%; height: 100%;
+                        source: root.cover;
+                        image-fit: ImageFit.cover;
+                    }
+                    if root.photo-count > 1 : Rectangle {
+                        x: parent.width - self.width - 4px;
+                        y: parent.height - self.height - 4px;
+                        height: 18px;
+                        width: pc-txt.preferred-width + 10px;
+                        border-radius: 9px;
+                        background: #0b090dcc;
+                        border-width: 1px;
+                        border-color: Theme.border-default;
+                        pc-txt := Text {
+                            width: 100%; height: 100%;
+                            text: root.photo-count + "";
+                            color: #ffffff;
+                            font-size: 9.5px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if !root.has-cover : VecIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        commands: Icons.disc;
+                        icon-size: 32px;
+                        stroke-color: Theme.text-muted;
+                    }
+                    art-cov-ta := TouchArea {
+                        enabled: root.has-cover;
+                        mouse-cursor: root.has-cover ? pointer : default;
+                        clicked => { root.open-photo(); }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 5px;
+                    horizontal-stretch: 1;
+
+                    Text {
+                        text: "Исполнитель";
+                        color: Theme.text-secondary;
+                        font-size: Theme.text-caption;
+                        font-weight: 500;
+                    }
+                    Text {
+                        text: root.artist-name;
+                        color: Theme.text-primary;
+                        font-size: 30px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    if root.artist-genre != "" || root.artist-listeners != "" : HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        if root.artist-genre != "" : Text {
+                            text: root.artist-genre;
+                            color: Theme.text-muted;
+                            font-size: Theme.text-caption;
+                            vertical-alignment: center;
+                        }
+                        if root.artist-listeners != "" : MetaBadge {
+                            y: (parent.height - self.height) / 2;
+                            text: root.artist-listeners;
+                        }
+                    }
+                }
+
+                FilterChip {
+                    y: 26px;
+                    label: "← Назад";
+                    clicked => { root.go-back(); }
+                }
+            }
+
+            if root.loading : Rectangle {
+                height: 76px;
+                border-radius: Theme.radius-card;
+                background: Theme.surface-card;
+                Text {
+                    text: "Загрузка песен и релизов…";
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if !root.loading && root.error-text != "" : Rectangle {
+                height: 76px;
+                border-radius: Theme.radius-card;
+                background: Theme.surface-card;
+                Text {
+                    text: root.error-text;
+                    color: Theme.text-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+
+            if !root.loading && root.top-tracks.length > 0 : VerticalLayout {
+                spacing: 10px;
+                Text {
+                    text: "Популярные треки";
+                    color: Theme.text-primary;
+                    font-size: Theme.text-section;
+                    font-weight: 700;
+                }
+                for tr in root.top-tracks : TrackRowCard {
+                    track: tr;
+                    is-current: tr.key == root.current-track-key;
+                    show-source: false;
+                    link-title: true;
+                    link-artist: true;
+                    play-clicked => { root.play-track(tr.key); }
+                    like-clicked => { root.like-track(tr.key); }
+                    dislike-clicked => { root.dislike-track(tr.key); }
+                    title-clicked => { root.open-album(tr.album-id, tr.album != "" ? tr.album : tr.title, tr.artist); }
+                    artist-chip-clicked(name, id) => { root.open-artist(name, id); }
+                    more-clicked(t, px, py) => { root.more-track(t, px, py); }
+                }
+            }
+
+            if !root.loading && root.releases.length > 0 : VerticalLayout {
+                spacing: 10px;
+                Text {
+                    text: "Синглы, EP и альбомы";
+                    color: Theme.text-primary;
+                    font-size: Theme.text-section;
+                    font-weight: 700;
+                }
+                for rel in root.releases : Rectangle {
+                    height: 64px;
+                    border-radius: Theme.radius-card;
+                    background: rel-ta.has-hover ? Theme.surface-card-hover : Theme.surface-card;
+                    border-width: 1px;
+                    border-color: rel-ta.has-hover ? Theme.border-strong : Theme.border-subtle;
+                    animate background { duration: Theme.dur-hover; easing: ease-out; }
+
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 12px;
+
+                        Rectangle {
+                            width: 44px; height: 44px;
+                            border-radius: Theme.radius-thumb;
+                            clip: true;
+                            background: #1b1721;
+                            if rel.has-cover : Image {
+                                width: 100%; height: 100%;
+                                source: rel.cover;
+                                image-fit: ImageFit.cover;
+                            }
+                            if !rel.has-cover : VecIcon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                commands: Icons.disc;
+                                icon-size: 18px;
+                                stroke-color: Theme.text-muted;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: rel.title;
+                                color: Theme.text-primary;
+                                font-size: Theme.text-card;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: rel.release-type
+                                    + (rel.year > 0 ? " · " + rel.year : "")
+                                    + (rel.track-count > 0 ? " · " + rel.track-count + " трек(ов)" : "");
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    rel-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-album(rel.album-id, rel.title, rel.artist); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+export component AlbumView inherits Rectangle {
+    in property <string> album-title: "";
+    in property <string> album-artist: "";
+    in property <[ArtistChip]> album-artists;
+    in property <string> release-type: "";
+    in property <int> release-year: 0;
+    in property <int> track-count: 0;
+    in property <string> record-label: "";
+    in property <string> genre: "";
+    in property <bool> has-cover: false;
+    in property <image> cover;
+    in property <bool> loading: false;
+    in property <string> error-text: "";
+    in property <[TrackItem]> tracks;
+    in property <string> current-track-key: "";
+    callback go-back();
+    callback open-photo();
+    callback open-artist(string, string);
+    callback play-album();
+    callback play-track(string);
+    callback like-track(string);
+    callback dislike-track(string);
+    callback more-track(TrackItem, length, length);
+
+    background: transparent;
+
+    ScrollView {
+        width: 100%; height: 100%;
+
+        VerticalLayout {
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-top: 24px;
+            padding-bottom: 132px;
+            spacing: 20px;
+            alignment: start;
+
+            HorizontalLayout {
+                spacing: 20px;
+                alignment: start;
+
+                Rectangle {
+                    width: 132px;
+                    height: 132px;
+                    border-radius: 16px;
+                    clip: true;
+                    background: #1b1721;
+                    border-width: 1px;
+                    border-color: root.has-cover && alb-cov-ta.has-hover ? Theme.border-strong : Theme.border-image;
+                    animate border-color { duration: Theme.dur-hover; easing: ease-out; }
+
+                    if root.has-cover : Image {
+                        width: 100%; height: 100%;
+                        source: root.cover;
+                        image-fit: ImageFit.cover;
+                    }
+                    if !root.has-cover : VecIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        commands: Icons.disc;
+                        icon-size: 40px;
+                        stroke-color: Theme.text-muted;
+                    }
+                    if root.has-cover : Rectangle {
+                        width: 100%; height: 100%;
+                        background: #0b090d80;
+                        opacity: alb-cov-ta.has-hover ? 1.0 : 0.0;
+                        animate opacity { duration: Theme.dur-hover; easing: ease-out; }
+                        VecIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            commands: Icons.expand;
+                            icon-size: 22px;
+                            stroke-color: #ffffff;
+                        }
+                    }
+                    alb-cov-ta := TouchArea {
+                        enabled: root.has-cover;
+                        mouse-cursor: root.has-cover ? pointer : default;
+                        clicked => { root.open-photo(); }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 6px;
+                    horizontal-stretch: 1;
+
+                    if root.release-type != "" : Text {
+                        text: root.release-type;
+                        color: Theme.accent-hover;
+                        font-size: Theme.text-caption;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.album-title;
+                        color: Theme.text-primary;
+                        font-size: 28px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    ArtistLinks {
+                        width: 100%;
+                        artists: root.album-artists;
+                        fallback-artist: root.album-artist;
+                        font-size: 16px;
+                        font-weight: 600;
+                        base-color: Theme.text-primary;
+                        hover-color: Theme.accent-hover;
+                        link-enabled: true;
+                        artist-clicked(name, id) => { root.open-artist(name, id); }
+                    }
+                    Text {
+                        text: (root.release-year > 0 ? root.release-year + " · " : "")
+                            + (root.genre != "" ? root.genre + " · " : "")
+                            + (root.track-count > 0 ? root.track-count + " трек(ов)" : "");
+                        color: Theme.text-secondary;
+                        font-size: Theme.text-caption;
+                    }
+                    if root.record-label != "" : Text {
+                        text: "Лейбл: " + root.record-label;
+                        color: Theme.text-muted;
+                        font-size: Theme.text-caption;
+                        wrap: word-wrap;
+                    }
+                    if !root.loading && root.tracks.length > 0 : HorizontalLayout {
+                        padding-top: 6px;
+                        alignment: start;
+                        Rectangle {
+                            height: 36px;
+                            min-width: alb-play-txt.preferred-width + 44px;
+                            border-radius: 18px;
+                            background: alb-play-ta.pressed ? Theme.accent : (alb-play-ta.has-hover ? Theme.accent-hover : Theme.accent);
+                            animate background { duration: Theme.dur-hover; easing: ease-out; }
+
+                            HorizontalLayout {
+                                padding-left: 15px;
+                                padding-right: 17px;
+                                spacing: 7px;
+                                alignment: center;
+                                Rectangle {
+                                    width: 13px;
+                                    background: transparent;
+                                    VecIcon {
+                                        y: (parent.height - self.height) / 2;
+                                        commands: Icons.play-fill;
+                                        icon-size: 13px;
+                                        stroke-w: 0px;
+                                        fill-color: #ffffff;
+                                    }
+                                }
+                                alb-play-txt := Text {
+                                    text: "Слушать альбом";
+                                    color: #ffffff;
+                                    font-size: Theme.text-caption;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            alb-play-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.play-album(); }
+                            }
+                        }
+                    }
+                }
+
+                FilterChip {
+                    y: 4px;
+                    label: "← Назад";
+                    clicked => { root.go-back(); }
+                }
+            }
+
+            if root.loading : Rectangle {
+                height: 76px;
+                border-radius: Theme.radius-card;
+                background: Theme.surface-card;
+                Text {
+                    text: "Загрузка треклиста и данных лейбла…";
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if !root.loading && root.error-text != "" : Rectangle {
+                height: 76px;
+                border-radius: Theme.radius-card;
+                background: Theme.surface-card;
+                Text {
+                    text: root.error-text;
+                    color: Theme.text-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+
+            if !root.loading && root.tracks.length > 0 : VerticalLayout {
+                spacing: 8px;
+                for tr in root.tracks : TrackRowCard {
+                    track: tr;
+                    is-current: tr.key == root.current-track-key;
+                    show-source: false;
+                    link-artist: true;
+                    play-clicked => { root.play-track(tr.key); }
+                    like-clicked => { root.like-track(tr.key); }
+                    dislike-clicked => { root.dislike-track(tr.key); }
+                    artist-chip-clicked(name, id) => { root.open-artist(name, id); }
+                    more-clicked(t, px, py) => { root.more-track(t, px, py); }
+                }
+            }
+        }
+    }
+}
+
+
+export component LocalSongsView inherits Rectangle {
+    in property <[TrackItem]> tracks;
+    in property <int> total-count: 0;
+    in property <string> current-track-key: "";
+    in property <bool> has-more: false;
+    callback play-track(string);
+    callback like-track(string);
+    callback dislike-track(string);
+    callback open-artist(string, string);
+    callback more-track(TrackItem, length, length);
+    callback open-folder();
+    callback rescan();
+    callback load-more();
+
+    background: transparent;
+
+    ScrollView {
+        width: 100%; height: 100%;
+
+        VerticalLayout {
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-top: 26px;
+            padding-bottom: 132px;
+            spacing: 20px;
+            alignment: start;
+
+            HorizontalLayout {
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 16px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 56px;
+                        height: 56px;
+                        border-radius: 12px;
+                        background: @linear-gradient(135deg, #38bdf8 0%, #2563eb 60%, #1e1b4b 100%);
+                        border-width: 1px;
+                        border-color: #ffffff28;
+
+                        VecIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            commands: Icons.folder;
+                            icon-size: 26px;
+                            stroke-color: #ffffff;
+                            stroke-w: 1.9px;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text {
+                            text: "Локальные песни";
+                            color: Theme.text-primary;
+                            font-size: Theme.text-h1;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: (root.total-count > 0 ? root.total-count : root.tracks.length) + " трек(ов) из папки «Музыка»";
+                            color: Theme.text-secondary;
+                            font-size: Theme.text-card;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    padding-top: 10px;
+                    FilterChip {
+                        label: "Открыть папку";
+                        icon: Icons.folder;
+                        clicked => { root.open-folder(); }
+                    }
+                    FilterChip {
+                        label: "Пересканировать";
+                        icon: Icons.refresh;
+                        clicked => { root.rescan(); }
+                    }
+                }
+            }
+
+            if root.tracks.length == 0 : Rectangle {
+                height: 180px;
+                border-radius: Theme.radius-panel;
+                background: Theme.surface-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    padding: 20px;
+                    HorizontalLayout {
+                        alignment: center;
+                        VecIcon {
+                            commands: Icons.folder;
+                            icon-size: 30px;
+                            stroke-color: Theme.text-muted;
+                        }
+                    }
+                    Text {
+                        text: "Папка «Музыка» пока пуста";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-title;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "Нажмите «Открыть папку», закиньте MP3/FLAC/WAV/OGG/M4A/AAC (и .lrc для текста), затем «Пересканировать».";
+                        color: Theme.text-secondary;
+                        font-size: Theme.text-caption;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if root.tracks.length > 0 : VerticalLayout {
+                spacing: 8px;
+                for tr in root.tracks : TrackRowCard {
+                    track: tr;
+                    is-current: tr.key == root.current-track-key;
+                    show-source: false;
+                    link-artist: true;
+                    play-clicked => { root.play-track(tr.key); }
+                    like-clicked => { root.like-track(tr.key); }
+                    dislike-clicked => { root.dislike-track(tr.key); }
+                    artist-chip-clicked(name, id) => { root.open-artist(name, id); }
+                    more-clicked(t, px, py) => { root.more-track(t, px, py); }
+                }
+                if root.has-more : HorizontalLayout {
+                    alignment: center;
+                    padding-top: 8px;
+                    FilterChip {
+                        label: "Показать ещё";
+                        icon: Icons.chevron-down;
+                        clicked => { root.load-more(); }
+                    }
+                }
+            }
+        }
+    }
+}
