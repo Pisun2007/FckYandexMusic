@@ -1,0 +1,90 @@
+
+export global Theme {
+    out property <color> bg-base: #0b090d;
+    out property <color> bg-chrome: #0d0b10d8;
+    out property <color> bg-sidebar: #0e0c11c8;
+
+    out property <color> surface-card: #ffffff0c;
+    out property <color> surface-card-hover: #ffffff16;
+    out property <color> surface-card-active: #ffffff1f;
+    out property <color> surface-control: #ffffff12;
+    out property <color> surface-control-hover: #ffffff20;
+    out property <color> surface-control-press: #ffffff2a;
+    out property <color> surface-input: #ffffff0f;
+    out property <color> surface-input-focus: #ffffff18;
+    out property <color> surface-panel: #141118a8;
+    out property <color> surface-elevated: #1b1722;
+    out property <color> surface-dock-bar: #131018fa;
+    out property <color> surface-scrim: #060508d4;
+    out property <color> surface-pill-active: #f7f6fa;
+    out property <color> surface-play-hero: #ffffff1c;
+    out property <color> surface-play-hero-hover: #ffffff2a;
+    out property <color> surface-badge: #ffffff10;
+    out property <color> surface-cover-sm: #1b1721;
+    out property <color> surface-cover-lg: #17131d;
+
+    out property <color> border-subtle: #ffffff12;
+    out property <color> border-default: #ffffff1f;
+    out property <color> border-strong: #ffffff38;
+    out property <color> border-image: #ffffff1a;
+    out property <color> border-focus: #f7f6facc;
+    out property <color> border-tooltip: #ffffff28;
+
+    out property <color> text-primary: #f7f6fa;
+    out property <color> text-secondary: #b9b5c2;
+    out property <color> text-muted: #938e9e;
+    out property <color> text-on-light: #0b090d;
+    out property <color> text-on-accent: #ffffff;
+
+    out property <color> accent: #f43f5e;
+    out property <color> accent-hover: #fb7185;
+    out property <color> accent-soft: #f43f5e26;
+    out property <color> dislike: #38bdf8;
+    out property <color> dislike-soft: #38bdf826;
+    out property <color> success: #22c55e;
+    out property <color> danger-hover: #e11d48;
+
+    out property <color> wave-played: #f7f6fa;
+    out property <color> wave-unplayed: #ffffff38;
+    out property <color> wave-pill-bg: #120f16b8;
+
+    out property <length> space-1: 4px;
+    out property <length> space-2: 8px;
+    out property <length> space-3: 12px;
+    out property <length> space-4: 16px;
+    out property <length> space-5: 20px;
+    out property <length> space-6: 24px;
+    out property <length> space-8: 32px;
+
+    out property <length> radius-thumb: 8px;
+    out property <length> radius-control: 10px;
+    out property <length> radius-card: 12px;
+    out property <length> radius-tile: 14px;
+    out property <length> radius-panel: 16px;
+    out property <length> radius-artwork: 20px;
+    out property <length> radius-pill: 999px;
+
+    out property <length> titlebar-h: 48px;
+    out property <length> sidebar-w: 58px;
+    out property <length> side-col-w: 288px;
+
+    out property <string> font-sans: "Segoe UI";
+    out property <length> text-display: 38px;
+    out property <length> text-h1: 26px;
+    out property <length> text-section: 20px;
+    out property <length> text-title: 16px;
+    out property <length> text-body: 14px;
+    out property <length> text-card: 13.5px;
+    out property <length> text-caption: 12px;
+    out property <length> text-micro: 11px;
+
+    in-out property <bool> reduced-motion: false;
+    out property <duration> dur-press: reduced-motion ? 0ms : 110ms;
+    out property <duration> dur-hover: reduced-motion ? 0ms : 160ms;
+    out property <duration> dur-panel: reduced-motion ? 0ms : 240ms;
+    out property <duration> dur-overlay: reduced-motion ? 0ms : 260ms;
+    out property <duration> dur-menu: reduced-motion ? 0ms : 220ms;
+    out property <duration> dur-backdrop: reduced-motion ? 0ms : 360ms;
+    out property <duration> dur-lyric: reduced-motion ? 0ms : 280ms;
+    out property <duration> dur-sweep: 0ms;
+}
